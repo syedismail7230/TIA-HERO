@@ -134,8 +134,11 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    const finePointerQuery = window.matchMedia('(hover: hover) and (pointer: fine)');
+    const isMobileView = () => window.innerWidth < 768 || !finePointerQuery.matches;
+
     const onPointerMove = (e: PointerEvent) => {
-      if (e.pointerType !== 'mouse') {
+      if (e.pointerType !== 'mouse' || isMobileView()) {
         cursorStateRef.current.visible = false;
         syncCursorTransform();
         return;
@@ -147,7 +150,7 @@ export default function App() {
     };
 
     const onPointerDown = (e: PointerEvent) => {
-      if (e.pointerType !== 'mouse') return;
+      if (e.pointerType !== 'mouse' || isMobileView()) return;
       cursorStateRef.current.pressed = true;
       syncCursorTransform();
     };

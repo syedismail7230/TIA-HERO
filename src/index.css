@@ -31,7 +31,7 @@
   }
 }
 
-@media (hover: hover) and (pointer: fine) {
+@media (hover: hover) and (pointer: fine) and (min-width: 768px) {
   .custom-cursor-stage,
   .custom-cursor-stage * {
     cursor: none !important;

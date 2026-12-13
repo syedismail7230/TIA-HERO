@@ -113,6 +113,17 @@ export function TiaHeroCanvas({
     };
     reducedMotionQuery.addEventListener('change', onMotionPrefChange);
 
+    const finePointerQuery = window.matchMedia('(hover: hover) and (pointer: fine)');
+    const isDesktopCursorEnv = () =>
+      finePointerQuery.matches &&
+      window.innerWidth >= 768 &&
+      (mountEl.clientWidth || window.innerWidth) >= 768;
+    let cursorSnatchAllowed = isDesktopCursorEnv();
+    const onPointerMediaChange = () => {
+      cursorSnatchAllowed = isDesktopCursorEnv();
+    };
+    finePointerQuery.addEventListener('change', onPointerMediaChange);
+
     // Transparent WebGL canvas so pure #FFFFFF page background stays 100% crisp white
     const renderer = new THREE.WebGLRenderer({
       antialias: !isSoftwareGl,
@@ -668,6 +679,14 @@ export function TiaHeroCanvas({
       if (!mountEl) return;
       const w = Math.max(1, mountEl.clientWidth || window.innerWidth || 1);
       const h = Math.max(1, mountEl.clientHeight || window.innerHeight || 1);
+      cursorSnatchAllowed = isDesktopCursorEnv();
+      if (!cursorSnatchAllowed && rigRef.current?.isHolding()) {
+        rigRef.current.releaseCursorGrab(false);
+        holdElapsed = 0;
+        breakFreeMeter = 0;
+        forceSamples.length = 0;
+        emitGrabReleased();
+      }
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h, false);
@@ -775,8 +794,8 @@ export function TiaHeroCanvas({
         recentPointerSpeed = THREE.MathUtils.damp(recentPointerSpeed, 0, 8.0, dt);
 
         if (rig.isHolding()) {
-          // Release cleanly if user switched to orbit/seated mode
-          if (mode === 'orbit' || moveMode === 'seated') {
+          // Release cleanly if user switched to orbit/seated mode or mobile viewport
+          if (mode === 'orbit' || moveMode === 'seated' || !cursorSnatchAllowed) {
             rig.releaseCursorGrab(false);
             holdElapsed = 0;
             forceSamples.length = 0;
@@ -835,6 +854,7 @@ export function TiaHeroCanvas({
             hoveredZone === 'crown' ||
             hoveredZone === 'nose';
           const canTryCatch =
+            cursorSnatchAllowed &&
             moveMode === 'chase' &&
             mode !== 'orbit' &&
             hasActiveCursor &&
@@ -958,6 +978,7 @@ export function TiaHeroCanvas({
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       reducedMotionQuery.removeEventListener('change', onMotionPrefChange);
+      finePointerQuery.removeEventListener('change', onPointerMediaChange);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('message', onWindowMessage);
       document.removeEventListener('pointerleave', onPointerLeave);
