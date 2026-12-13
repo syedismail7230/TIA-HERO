@@ -62,7 +62,7 @@ function applyCharacterDelta(
 
 const ROAM_RADIUS = 1.25;
 const MAX_WALK_RADIUS = 2.05;
-const SHOULDER_HEIGHT = 1.08;
+const SHOULDER_HEIGHT = 0.90;
 
 export class TiaRigController {
   private readonly rootGroup: THREE.Group;

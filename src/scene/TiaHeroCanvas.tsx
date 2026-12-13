@@ -135,17 +135,17 @@ export function TiaHeroCanvas({
     controls.maxDistance = 6.8;
     controls.minPolarAngle = Math.PI * 0.14;
     controls.maxPolarAngle = Math.PI * 0.49;
-    controls.target.set(0, 0.84, 0);
+    controls.target.set(0, 0.72, 0);
     controls.enabled = propsRef.current.interactionMode === 'orbit';
 
     const characterPivot = new THREE.Group();
     scene.add(characterPivot);
 
     // Simplified collision proxy attached to characterPivot for zero-lag raycasting
-    const proxyGeo = new THREE.CylinderGeometry(0.62, 0.68, 1.85, 16);
+    const proxyGeo = new THREE.CylinderGeometry(0.54, 0.58, 1.56, 16);
     const proxyMat = new THREE.MeshBasicMaterial({ visible: false });
     const hitProxy = new THREE.Mesh(proxyGeo, proxyMat);
-    hitProxy.position.set(0, 0.92, 0);
+    hitProxy.position.set(0, 0.78, 0);
     hitProxy.layers.set(1);
     characterPivot.add(hitProxy);
 
@@ -182,11 +182,11 @@ export function TiaHeroCanvas({
       const followX = charX * 0.44;
       const followZ = charZ * 0.34;
       const dist = aspect < 0.85 ? 5.25 : 4.28;
-      outPos.set(followX, 1.06, followZ + dist);
-      outLook.set(followX, 0.84, followZ);
+      outPos.set(followX, 0.94, followZ + dist);
+      outLook.set(followX, 0.72, followZ);
     };
 
-    const currentLookAt = new THREE.Vector3(0, 0.84, 0);
+    const currentLookAt = new THREE.Vector3(0, 0.72, 0);
     computeDesiredCamera(width / height, 0, 0, camera.position, currentLookAt);
     camera.lookAt(currentLookAt);
     controls.target.copy(currentLookAt);
@@ -200,8 +200,10 @@ export function TiaHeroCanvas({
       isUserOrbiting = false;
     };
 
-    // Load the Meshy bipedal rigged GLB
+    // Load the Meshy bipedal rigged GLB (works on both root domains and subpath embeds)
     const loader = new GLTFLoader();
+    loader.setCrossOrigin('anonymous');
+    const modelUrl = new URL('models/tia-meshy.glb', document.baseURI).href;
 
     let disposed = false;
     let furHandle: FurSystemHandle | null = null;
@@ -209,7 +211,7 @@ export function TiaHeroCanvas({
     propsRef.current.onLoadStateChange({ status: 'loading', progress: 4 });
 
     loader.load(
-      '/models/tia-meshy.glb',
+      modelUrl,
       (gltf) => {
         if (disposed) return;
 
@@ -218,12 +220,12 @@ export function TiaHeroCanvas({
         // Upgrade base skin + attach 12 synchronized skinned volumetric fur shells & deeper blue grading
         furHandle = attachPlushFurSystem(model, renderer, isSoftwareGl);
 
-        // Normalize scale so character stands cleanly at ~1.76m grounded flush on y = 0
+        // Normalize scale so character stands cleanly at ~1.48m grounded flush on y = 0
         model.updateMatrixWorld(true);
         const box = new THREE.Box3().setFromObject(model);
         const size = box.getSize(new THREE.Vector3());
         const center = box.getCenter(new THREE.Vector3());
-        const targetHeight = 1.76;
+        const targetHeight = 1.48;
         const scale = size.y > 0.001 ? targetHeight / size.y : 1;
 
         model.scale.setScalar(scale);
@@ -339,12 +341,6 @@ export function TiaHeroCanvas({
       if (nextHover !== isHovering) {
         isHovering = nextHover;
         propsRef.current.onHoverChange(nextHover);
-        renderer.domElement.style.cursor =
-          propsRef.current.interactionMode === 'orbit'
-            ? 'grab'
-            : nextHover
-              ? 'pointer'
-              : 'default';
       }
     };
 
@@ -419,8 +415,8 @@ export function TiaHeroCanvas({
 
     const handleResize = () => {
       if (!mountEl) return;
-      const w = mountEl.clientWidth || window.innerWidth;
-      const h = mountEl.clientHeight || window.innerHeight;
+      const w = Math.max(1, mountEl.clientWidth || window.innerWidth || 1);
+      const h = Math.max(1, mountEl.clientHeight || window.innerHeight || 1);
       camera.aspect = w / h;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h, false);

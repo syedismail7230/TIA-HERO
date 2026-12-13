@@ -31,6 +31,13 @@
   }
 }
 
+@media (hover: hover) and (pointer: fine) {
+  .custom-cursor-stage,
+  .custom-cursor-stage * {
+    cursor: none !important;
+  }
+}
+
 .font-display {
   font-family: var(--font-display);
 }

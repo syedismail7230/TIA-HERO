@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { TiaHeroCanvas } from './scene/TiaHeroCanvas';
 import type {
   InteractionMode,
@@ -17,6 +17,7 @@ interface EmbedConfig {
 }
 
 const DEFAULT_HEADLINE = 'Chase your dreams with us';
+const CURSOR_SIZE = 34;
 
 function parseEmbedConfig(): EmbedConfig {
   if (typeof window === 'undefined') {
@@ -92,6 +93,72 @@ export default function App() {
     progress: 0,
   });
 
+  // Zero-lag GPU-accelerated custom cursor (/cursor.png) state stored in refs
+  const cursorElRef = useRef<HTMLImageElement | null>(null);
+  const cursorStateRef = useRef({
+    x: -100,
+    y: -100,
+    visible: false,
+    hoveringChar: false,
+    pressed: false,
+  });
+
+  const syncCursorTransform = useCallback(() => {
+    const el = cursorElRef.current;
+    if (!el) return;
+    const s = cursorStateRef.current;
+    const half = CURSOR_SIZE * 0.5;
+    const scale = s.pressed ? 0.86 : s.hoveringChar ? 1.14 : 1.0;
+    el.style.opacity = s.visible ? '1' : '0';
+    el.style.transform = `translate3d(${s.x - half}px, ${s.y - half}px, 0) scale(${scale})`;
+  }, []);
+
+  useEffect(() => {
+    const onPointerMove = (e: PointerEvent) => {
+      if (e.pointerType !== 'mouse') {
+        cursorStateRef.current.visible = false;
+        syncCursorTransform();
+        return;
+      }
+      cursorStateRef.current.x = e.clientX;
+      cursorStateRef.current.y = e.clientY;
+      cursorStateRef.current.visible = true;
+      syncCursorTransform();
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.pointerType !== 'mouse') return;
+      cursorStateRef.current.pressed = true;
+      syncCursorTransform();
+    };
+
+    const onPointerUp = () => {
+      if (!cursorStateRef.current.pressed) return;
+      cursorStateRef.current.pressed = false;
+      syncCursorTransform();
+    };
+
+    const hideCursor = () => {
+      cursorStateRef.current.visible = false;
+      cursorStateRef.current.pressed = false;
+      syncCursorTransform();
+    };
+
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('pointerdown', onPointerDown, { passive: true });
+    window.addEventListener('pointerup', onPointerUp, { passive: true });
+    document.addEventListener('pointerleave', hideCursor);
+    window.addEventListener('blur', hideCursor);
+
+    return () => {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('pointerup', onPointerUp);
+      document.removeEventListener('pointerleave', hideCursor);
+      window.removeEventListener('blur', hideCursor);
+    };
+  }, [syncCursorTransform]);
+
   // Sync transparent document root background when embedded with bg=transparent
   useEffect(() => {
     const htmlEl = document.documentElement;
@@ -127,9 +194,13 @@ export default function App() {
     setMovementMode((prev) => (prev === 'seated' ? 'roam' : prev));
   }, []);
 
-  const handleHoverChange = useCallback(() => {
-    // Cursor feedback handled directly on WebGL canvas
-  }, []);
+  const handleHoverChange = useCallback(
+    (hovering: boolean) => {
+      cursorStateRef.current.hoveringChar = hovering;
+      syncCursorTransform();
+    },
+    [syncCursorTransform],
+  );
 
   const mainBgClass = embedConfig.transparentBg
     ? 'bg-transparent'
@@ -137,13 +208,13 @@ export default function App() {
 
   return (
     <main
-      className={`relative h-screen w-screen overflow-hidden select-none ${mainBgClass}`}
+      className={`custom-cursor-stage relative h-screen w-screen overflow-hidden select-none ${mainBgClass}`}
       style={
         embedConfig.customBg ? { backgroundColor: embedConfig.customBg } : undefined
       }
     >
       {/* Bold Hero Headline Layered Directly Behind the Transparent 3D Koala */}
-      {embedConfig.headlineText && (
+      {embedConfig.headlineText && loadState.status === 'ready' && (
         <div
           className="pointer-events-none absolute inset-0 z-0 flex items-center justify-center px-6"
           aria-hidden="false"
@@ -182,7 +253,20 @@ export default function App() {
         </footer>
       )}
 
-      {/* Clean Loading State (transparent-safe when embedded) */}
+      {/* Custom Brand Cursor (./cursor.png) */}
+      <img
+        ref={cursorElRef}
+        src="./cursor.png"
+        alt=""
+        aria-hidden="true"
+        draggable={false}
+        width={CURSOR_SIZE}
+        height={CURSOR_SIZE}
+        className="pointer-events-none fixed left-0 top-0 z-50 h-[34px] w-[34px] select-none opacity-0 transition-opacity duration-100 will-change-transform"
+        style={{ transform: 'translate3d(-100px, -100px, 0)' }}
+      />
+
+      {/* Animated Brand Preloader (./preloader.gif) */}
       {loadState.status !== 'ready' && (
         <div
           className={`fixed inset-0 z-30 flex items-center justify-center ${
@@ -192,19 +276,14 @@ export default function App() {
           aria-live="polite"
         >
           {loadState.status === 'loading' ? (
-            <div className="flex w-52 flex-col items-center gap-3">
-              <div className="h-1 w-full overflow-hidden rounded-full bg-slate-200/70">
-                <div
-                  className="h-full origin-left bg-[#2A5CB0] transition-transform duration-150 ease-out"
-                  style={{
-                    transform: `scaleX(${Math.max(0.06, loadState.progress / 100)})`,
-                  }}
-                />
-              </div>
-              <span className="font-mono-tabular text-xs text-slate-400">
-                {loadState.progress}%
-              </span>
-            </div>
+            <img
+              src="./preloader.gif"
+              alt="Loading..."
+              draggable={false}
+              className={`h-auto w-64 max-w-[75vw] select-none sm:w-80 ${
+                embedConfig.transparentBg ? 'mix-blend-multiply' : ''
+              }`}
+            />
           ) : (
             <div className="flex flex-col items-center gap-3 text-center">
               <p className="text-sm text-slate-600">

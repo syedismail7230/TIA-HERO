@@ -116,7 +116,7 @@ export class StudioStage {
 
     // Soft radial contact shadow directly beneath his feet
     const shadowTex = createSoftContactShadowTexture();
-    const contactGeo = new THREE.PlaneGeometry(1.5, 1.4);
+    const contactGeo = new THREE.PlaneGeometry(1.28, 1.2);
     this.contactShadowMat = new THREE.MeshBasicMaterial({
       map: shadowTex,
       transparent: true,
