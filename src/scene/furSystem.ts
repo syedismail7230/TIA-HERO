@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { FaceExpressionState } from '../types/hero';
 
 /**
  * Generates a seamless 512x512 ultra-soft plush fur DataTexture:
@@ -148,15 +149,19 @@ float tiaComputeSmoothFaceMask(vec3 bindPos) {
   vec3 eyeDelta = vec3((ax - 0.133) / 0.070, (bindPos.y - 0.676) / 0.066, (bindPos.z - 0.195) / 0.13);
   float eyeMask = 1.0 - smoothstep(0.68, 1.15, length(eyeDelta));
 
+  // Animated eyebrow zone (keep forehead fur softly trimmed so live brows read crisply)
+  vec3 browDelta = vec3((ax - 0.130) / 0.072, (bindPos.y - 0.804) / 0.044, (bindPos.z - 0.175) / 0.12);
+  float browMask = (1.0 - smoothstep(0.62, 1.15, length(browDelta))) * 0.78;
+
   // Exact measured plump koala nose zone (centered at x=0, y=0.625)
   vec3 noseDelta = vec3(ax / 0.066, (bindPos.y - 0.625) / 0.074, (bindPos.z - 0.220) / 0.13);
   float noseMask = 1.0 - smoothstep(0.68, 1.15, length(noseDelta));
 
   // Exact measured smile / muzzle lip zone (centered at x=0, y=0.535)
-  vec3 mouthDelta = vec3(ax / 0.108, (bindPos.y - 0.535) / 0.048, (bindPos.z - 0.205) / 0.13);
+  vec3 mouthDelta = vec3(ax / 0.112, (bindPos.y - 0.535) / 0.052, (bindPos.z - 0.205) / 0.13);
   float mouthMask = 1.0 - smoothstep(0.65, 1.12, length(mouthDelta));
 
-  return clamp(max(eyeMask, max(noseMask, mouthMask)), 0.0, 1.0);
+  return clamp(max(max(eyeMask, browMask), max(noseMask, mouthMask)), 0.0, 1.0);
 }
 
 float tiaComputeFurLengthScale(vec3 bindPos) {
@@ -188,12 +193,21 @@ float tiaComputeFurLengthScale(vec3 bindPos) {
 `;
 
 /**
- * Analytical bind-space SDF facial polish (infinite resolution, zero polygon faceting or seams):
- * - Perfectly round, glossy, symmetrical cartoon koala eyes with cerulean iris & crisp catchlights
- * - Plump, baby-smooth rounded koala nose with subtle satin highlight & soft symmetrical nostrils
- * - Silky-smooth curved happy smile with warm rosy interior & soft lip shading
+ * Real-time animated analytical bind-space SDF facial expressions:
+ * - Expressive animated curved eyebrows (lift, arch, curious asymmetric tilt)
+ * - Glossy round eyes with real-time cursor gaze tracking, natural blinking & happy smile-squint
+ * - Plump baby-smooth rounded koala nose with soft symmetrical nostrils
+ * - Live animated smile (widens, lifts corners, opens joyfully with rosy tongue or closes gently)
  */
 const SMOOTH_FACE_SDF_GLSL = /* glsl */ `
+uniform float uBlink;
+uniform float uHappySquint;
+uniform vec2 uEyeLook;
+uniform float uBrowRaise;
+uniform float uBrowTilt;
+uniform float uSmile;
+uniform float uMouthOpen;
+
 vec3 tiaRefineSmoothFace(
   vec3 bindPos,
   vec3 linCol,
@@ -213,13 +227,48 @@ vec3 tiaRefineSmoothFace(
   float x = bindPos.x;
   float y = bindPos.y;
   float ax = abs(x);
+  float sideSign = x >= 0.0 ? 1.0 : -1.0;
   vec3 col = linCol;
 
-  // Linear-space graded ivory muzzle & royal-cornflower fur bridge tones for seamless edge cleanup
+  // Linear-space graded plush tones for invisible seamless cleanup around animated features
   vec3 creamLin = vec3(0.71, 0.73, 0.76);
+  vec3 paleEyePatchLin = vec3(0.39, 0.48, 0.62);
   vec3 blueBridgeLin = vec3(0.048, 0.165, 0.485);
 
-  // === 1. PERFECTLY ROUND SMOOTH GLOSSY EYES (|x|=0.133, y=0.676) ===
+  // === 0. EXPRESSIVE ANIMATED EYEBROWS (|x| in [0.075..0.185], y around 0.77..0.84) ===
+  float browCleanZone =
+    (1.0 - smoothstep(0.056, 0.078, abs(ax - 0.130))) *
+    (1.0 - smoothstep(0.036, 0.054, abs(y - 0.800))) *
+    frontMask;
+
+  if (browCleanZone > 0.001) {
+    // Erase the static painted dark eyebrow cleanly into the surrounding forehead fur gradient
+    float maxC = max(col.r, max(col.g, col.b));
+    float isStaticBrow = 1.0 - smoothstep(0.03, 0.28, maxC);
+    float blueBlend = clamp(smoothstep(0.132, 0.175, ax) + smoothstep(0.802, 0.834, y) * 0.78, 0.0, 1.0);
+    vec3 foreheadBg = mix(paleEyePatchLin, blueBridgeLin, blueBlend);
+    col = mix(col, foreheadBg, browCleanZone * isStaticBrow);
+
+    // Animated arched brow curve: bu = -1 (inner) .. +1 (outer)
+    float bu = (ax - 0.130) / 0.054;
+    float sideLift = uBrowRaise * 0.019 + uBrowTilt * sideSign * 0.011;
+    float archAmt = 0.020 + max(0.0, uBrowRaise) * 0.008;
+    float browY = 0.794 + sideLift + archAmt * (1.0 - bu * bu) - 0.016 * bu - 0.005 * (uBrowTilt * sideSign) * bu;
+
+    float endTaper = sqrt(max(0.0, 1.0 - clamp(bu * bu, 0.0, 1.0)));
+    float browHalfThick = 0.0092 * mix(1.0, 0.54, smoothstep(-0.2, 1.0, bu)) * endTaper;
+    float browDist = abs(y - browY);
+    float browMask =
+      (1.0 - smoothstep(browHalfThick * 0.45, browHalfThick + 0.0036, browDist)) *
+      (1.0 - smoothstep(0.95, 1.04, abs(bu))) *
+      frontMask;
+
+    // Velvety dark espresso-charcoal animated eyebrow with subtle soft top highlight
+    vec3 browCol = mix(vec3(0.010, 0.013, 0.022), vec3(0.024, 0.030, 0.044), smoothstep(-0.006, 0.006, y - browY));
+    col = mix(col, browCol, browMask * 0.94);
+  }
+
+  // === 1. ANIMATED ROUND GLOSSY EYES (Gaze Tracking + Natural Blinking + Happy Squint!) ===
   float ex = ax - 0.133;
   float ey = y - 0.676;
   float ca = 0.9982; // cos(0.06)
@@ -247,33 +296,68 @@ vec3 tiaRefineSmoothFace(
     float outerEyeMask = (1.0 - smoothstep(0.968, 1.015, rimOval)) * frontMask;
     float innerScleraMask = (1.0 - smoothstep(0.962, 1.010, scleraOval)) * outerEyeMask;
 
-    // Smooth dark velvety lash/eyelid outline
+    // Animated upper & lower eyelids (blink closes smoothly; happySquint curves lower cheek gently upward!)
+    float upperLidY = mix(0.058, -0.014, uBlink) - (erx * erx) * mix(1.2, 2.6, uBlink);
+    float happyArc = uHappySquint * (0.024 - (erx * erx) * 6.2);
+    float lowerLidY = mix(-0.058, -0.015, uBlink) + max(0.0, happyArc);
+
+    float belowUpperLid = 1.0 - smoothstep(-0.0022, 0.0022, ery - upperLidY);
+    float aboveLowerLid = smoothstep(-0.0022, 0.0022, ery - lowerLidY);
+    float openAperture = innerScleraMask * belowUpperLid * aboveLowerLid;
+
+    // Base dark lash rim around eye oval
     col = mix(col, vec3(0.004, 0.005, 0.009), outerEyeMask);
 
-    // Glossy pearl-white sclera with gentle soft upper-eyelid shadow
-    float scleraShade = mix(0.68, 1.0, smoothstep(0.044, -0.018, ery));
-    col = mix(col, vec3(0.88, 0.90, 0.94) * scleraShade, innerScleraMask);
+    // Closed eyelid plush skin fill (visible during blinks & happy eye-squints!)
+    float closedUpper = outerEyeMask * smoothstep(-0.002, 0.0025, ery - upperLidY);
+    float closedLower = outerEyeMask * (1.0 - smoothstep(-0.0025, 0.002, ery - lowerLidY));
+    vec3 upperLidCol = mix(paleEyePatchLin * 0.96, paleEyePatchLin * 0.78, smoothstep(0.045, -0.020, ery));
+    vec3 lowerLidCol = mix(creamLin * 0.86, paleEyePatchLin * 0.90, smoothstep(-0.048, -0.005, ery));
+    col = mix(col, upperLidCol, closedUpper * smoothstep(0.02, 0.14, uBlink));
+    col = mix(col, lowerLidCol, closedLower * smoothstep(0.02, 0.14, max(uBlink, uHappySquint)));
 
-    // Perfectly circular cerulean-cobalt iris & velvety black pupil
-    vec2 irisRel = vec2(ax - 0.125, y - 0.672);
+    // Glossy pearl-white sclera with gentle soft upper-eyelid shadow
+    float scleraShade = mix(0.68, 1.0, smoothstep(upperLidY, upperLidY - 0.055, ery));
+    col = mix(col, vec3(0.88, 0.90, 0.94) * scleraShade, openAperture);
+
+    // Perfectly circular cerulean-cobalt iris & velvety black pupil tracking uEyeLook!
+    float eyeCenterX = x >= 0.0 ? 0.125 : -0.125;
+    vec2 irisRel = vec2(
+      x - (eyeCenterX + uEyeLook.x * 0.0135),
+      y - (0.672 + uEyeLook.y * 0.0115)
+    );
     float irisDist = length(irisRel);
-    float irisMask = (1.0 - smoothstep(0.0425, 0.0452, irisDist)) * innerScleraMask;
-    float pupilMask = (1.0 - smoothstep(0.0320, 0.0345, irisDist)) * innerScleraMask;
+    float irisMask = (1.0 - smoothstep(0.0425, 0.0452, irisDist)) * openAperture;
+    float pupilMask = (1.0 - smoothstep(0.0320, 0.0345, irisDist)) * openAperture;
 
     float irisGlow = smoothstep(0.0285, 0.0415, irisDist) * smoothstep(0.018, -0.036, irisRel.y);
     vec3 irisCol = mix(vec3(0.003, 0.018, 0.085), vec3(0.048, 0.285, 0.79), irisGlow);
     col = mix(col, irisCol, irisMask);
     col = mix(col, vec3(0.0018, 0.0022, 0.0045), pupilMask);
 
-    // Crisp round glossy specular catchlights (same upper-right light angle on both eyes)
-    float eyeCenterX = x >= 0.0 ? 0.125 : -0.125;
-    vec2 spRel = vec2(x - eyeCenterX, y - 0.672);
+    // Crisp round glossy specular catchlights gliding subtly with gaze
+    vec2 spRel = vec2(
+      x - (eyeCenterX + uEyeLook.x * 0.0055),
+      y - (0.672 + uEyeLook.y * 0.0050)
+    );
     float catchMain = 1.0 - smoothstep(0.0084, 0.0110, length(spRel - vec2(0.0138, 0.0158)));
     float catchSub  = 1.0 - smoothstep(0.0038, 0.0056, length(spRel - vec2(-0.0150, -0.0142)));
-    float catchAmt = clamp(catchMain + catchSub * 0.55, 0.0, 1.0) * innerScleraMask;
+    float catchAmt = clamp(catchMain + catchSub * 0.55, 0.0, 1.0) * openAperture;
     col = mix(col, vec3(1.0), catchAmt);
 
-    outEyeGlass = innerScleraMask;
+    // Crisp curved dark lash line gliding along the closing upper eyelid & happy squint crescent!
+    float upperLashLine =
+      (1.0 - smoothstep(0.0014, 0.0042, abs(ery - upperLidY))) *
+      outerEyeMask *
+      smoothstep(0.03, 0.16, uBlink);
+    float lowerSquintLine =
+      (1.0 - smoothstep(0.0012, 0.0034, abs(ery - lowerLidY))) *
+      outerEyeMask *
+      smoothstep(0.08, 0.28, uHappySquint) *
+      (1.0 - smoothstep(0.65, 0.92, uBlink));
+    col = mix(col, vec3(0.004, 0.005, 0.009), clamp(upperLashLine + lowerSquintLine * 0.72, 0.0, 1.0));
+
+    outEyeGlass = openAperture;
     outCatchlight = catchAmt;
   }
 
@@ -286,7 +370,6 @@ vec3 tiaRefineSmoothFace(
   float noseCleanZone = (1.0 - smoothstep(0.94, 1.24, noseSdf)) * frontMask;
 
   if (noseCleanZone > 0.001) {
-    // Erase any jagged hexagonal dark corners outside our smooth rounded nose
     float maxC = max(col.r, max(col.g, col.b));
     float isDarkOldNose = 1.0 - smoothstep(0.05, 0.28, maxC);
     float bgIsCream = smoothstep(0.642, 0.592, y);
@@ -300,7 +383,6 @@ vec3 tiaRefineSmoothFace(
     vec3 noseCol = mix(vec3(0.015, 0.017, 0.024), vec3(0.005, 0.006, 0.009), domeEdge);
     noseCol += vec3(0.022, 0.025, 0.033) * domeHL;
 
-    // Two tiny, ultra-soft symmetrical curved nostril dimples
     vec2 nostRel = vec2((ax - 0.021) / 0.011, (ny + 0.036 - (ax - 0.021) * 0.25) / 0.0075);
     float nostril = 1.0 - smoothstep(0.50, 1.05, length(nostRel));
     noseCol = mix(noseCol, vec3(0.0018, 0.0020, 0.0030), nostril * 0.80);
@@ -309,35 +391,40 @@ vec3 tiaRefineSmoothFace(
     outNoseSatin = noseMask;
   }
 
-  // === 3. SILKY-SMOOTH CURVED HAPPY SMILE (x in [-0.092..+0.092], y in [0.505..0.564]) ===
+  // === 3. LIVE ANIMATED SMILE & MOUTH (uSmile widens & lifts corners; uMouthOpen opens joyfully!) ===
   float smileZone =
-    (1.0 - smoothstep(0.088, 0.125, ax)) *
-    smoothstep(0.490, 0.510, y) *
-    (1.0 - smoothstep(0.568, 0.586, y)) *
+    (1.0 - smoothstep(0.095, 0.132, ax)) *
+    smoothstep(0.486, 0.506, y) *
+    (1.0 - smoothstep(0.574, 0.592, y)) *
     frontMask;
 
   if (smileZone > 0.001) {
     float keepBelowNose = smoothstep(0.985, 1.05, noseSdf);
 
-    // Smoothly blend out jagged old polygonal mouth pixels back to soft ivory muzzle cream
+    // Smoothly blend out jagged old static mouth pixels back to soft ivory muzzle cream
     float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
-    float isOldMouth = (1.0 - smoothstep(0.32, 0.62, luma)) * smoothstep(0.570, 0.550, y + ax * 0.10);
+    float isOldMouth = (1.0 - smoothstep(0.32, 0.64, luma)) * smoothstep(0.574, 0.550, y + ax * 0.08);
     float eraseMouth = smileZone * isOldMouth * keepBelowNose;
     col = mix(col, creamLin * 0.96, eraseMouth);
 
-    float xn = clamp(ax / 0.092, 0.0, 1.3);
-    float upperLipY = 0.538 + 0.025 * (xn * xn);
-    float lowerLipY = 0.505 + 0.058 * pow(max(xn, 0.0001), 1.78);
+    float smileWidth = mix(0.078, 0.100, uSmile);
+    float cornerLift = mix(0.018, 0.031, uSmile);
+    float upperCenterY = mix(0.533, 0.541, uSmile);
+    float openGap = mix(0.001, 0.038, uMouthOpen);
 
-    float insideX = 1.0 - smoothstep(0.92, 1.02, xn);
+    float xn = clamp(ax / smileWidth, 0.0, 1.35);
+    float upperLipY = upperCenterY + cornerLift * (xn * xn);
+    float lowerLipY = (upperCenterY - openGap) + (cornerLift + openGap) * pow(max(xn, 0.0001), 1.74);
+
+    float insideX = 1.0 - smoothstep(0.91, 1.02, xn);
     float belowUpper = 1.0 - smoothstep(-0.0018, 0.0022, y - upperLipY);
     float aboveLower = smoothstep(-0.0022, 0.0018, y - lowerLipY);
-    float openMouth = insideX * belowUpper * aboveLower * keepBelowNose * frontMask;
+    float openMouth = insideX * belowUpper * aboveLower * smoothstep(0.05, 0.16, uMouthOpen) * keepBelowNose * frontMask;
 
-    // Graceful tapered upper smile arc line
+    // Graceful tapered smile arc line (stays clean & cute even when mouth is softly closed!)
     float upperLine =
-      (1.0 - smoothstep(0.0016, 0.0042, abs(y - upperLipY))) *
-      (1.0 - smoothstep(0.94, 1.05, xn)) *
+      (1.0 - smoothstep(0.0016, 0.0044, abs(y - upperLipY))) *
+      (1.0 - smoothstep(0.93, 1.05, xn)) *
       keepBelowNose *
       frontMask;
 
@@ -347,16 +434,16 @@ vec3 tiaRefineSmoothFace(
       insideX *
       (1.0 - openMouth) *
       frontMask *
-      0.26;
+      (0.18 + 0.14 * uMouthOpen);
 
-    float tongueY = 0.524 - 0.012 * (xn * xn);
+    float tongueY = (upperCenterY - openGap * 0.45) - 0.010 * (xn * xn);
     float tongueMask = (1.0 - smoothstep(-0.004, 0.006, y - tongueY)) * openMouth;
-    float mouthDepth = smoothstep(0.506, 0.542, y);
+    float mouthDepth = smoothstep(upperCenterY - openGap, upperCenterY + 0.004, y);
     vec3 mouthCol = mix(vec3(0.33, 0.078, 0.090), vec3(0.10, 0.022, 0.028), mouthDepth);
     mouthCol = mix(mouthCol, vec3(0.54, 0.165, 0.180), tongueMask * 0.85);
 
     col = mix(col, mouthCol, openMouth);
-    col = mix(col, vec3(0.062, 0.020, 0.026), upperLine * 0.85);
+    col = mix(col, vec3(0.062, 0.020, 0.026), upperLine * 0.88);
     col = mix(col, creamLin * 0.78, lowerShade);
 
     outSmileSmooth = clamp(openMouth + upperLine, 0.0, 1.0);
@@ -367,7 +454,7 @@ vec3 tiaRefineSmoothFace(
 `;
 
 export interface FurSystemHandle {
-  update: (elapsed: number) => void;
+  update: (elapsed: number, expression?: FaceExpressionState) => void;
   dispose: () => void;
 }
 
@@ -376,7 +463,7 @@ const BASE_FUR_LENGTH = 0.019;
 
 /**
  * Upgrades the loaded Meshy koala SkinnedMesh with:
- * 1. Analytical SDF-polished round glossy eyes, plump baby-smooth nose & smooth curved smile + plush velvet base body
+ * 1. Real-time animated facial expressions (brows, blinking, gaze-tracking glossy eyes, smooth nose & smile)
  * 2. 7 fast, lightweight feathered alpha-blended skinned fur shells for an ultra-soft, high-FPS plush finish
  */
 export function attachPlushFurSystem(
@@ -386,6 +473,17 @@ export function attachPlushFurSystem(
 ): FurSystemHandle {
   const disposables: Array<{ dispose: () => void }> = [];
   const timeUniforms: Array<{ value: number }> = [];
+
+  // Shared live expression uniforms updated every frame with zero GC allocations
+  const exprUniforms = {
+    uBlink: { value: 0 },
+    uHappySquint: { value: 0 },
+    uEyeLook: { value: new THREE.Vector2(0, 0) },
+    uBrowRaise: { value: 0.08 },
+    uBrowTilt: { value: 0 },
+    uSmile: { value: 0.55 },
+    uMouthOpen: { value: 0.45 },
+  };
 
   const maxAnisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
   const strandTex = createSoftFurTexture(256);
@@ -439,6 +537,14 @@ export function attachPlushFurSystem(
     });
 
     basePhysicalMat.onBeforeCompile = (shader) => {
+      shader.uniforms.uBlink = exprUniforms.uBlink;
+      shader.uniforms.uHappySquint = exprUniforms.uHappySquint;
+      shader.uniforms.uEyeLook = exprUniforms.uEyeLook;
+      shader.uniforms.uBrowRaise = exprUniforms.uBrowRaise;
+      shader.uniforms.uBrowTilt = exprUniforms.uBrowTilt;
+      shader.uniforms.uSmile = exprUniforms.uSmile;
+      shader.uniforms.uMouthOpen = exprUniforms.uMouthOpen;
+
       shader.vertexShader =
         `varying vec3 vBaseBindPos;\n` +
         shader.vertexShader.replace(
@@ -510,7 +616,7 @@ export function attachPlushFurSystem(
             totalEmissiveRadiance += vec3(0.38, 0.40, 0.44) * _sdfCatchlight;`,
           );
     };
-    basePhysicalMat.customProgramCacheKey = () => 'tia-soft-base-sdf-v8';
+    basePhysicalMat.customProgramCacheKey = () => 'tia-soft-base-expr-v9';
     basePhysicalMat.needsUpdate = true;
     baseMesh.material = basePhysicalMat;
     disposables.push(basePhysicalMat);
@@ -652,9 +758,18 @@ export function attachPlushFurSystem(
   }
 
   return {
-    update(elapsed: number) {
+    update(elapsed: number, expression?: FaceExpressionState) {
       for (let i = 0; i < timeUniforms.length; i++) {
         timeUniforms[i].value = elapsed;
+      }
+      if (expression) {
+        exprUniforms.uBlink.value = expression.blink;
+        exprUniforms.uHappySquint.value = expression.happySquint;
+        exprUniforms.uEyeLook.value.set(expression.eyeLookX, expression.eyeLookY);
+        exprUniforms.uBrowRaise.value = expression.browRaise;
+        exprUniforms.uBrowTilt.value = expression.browTilt;
+        exprUniforms.uSmile.value = expression.smile;
+        exprUniforms.uMouthOpen.value = expression.mouthOpen;
       }
     },
     dispose() {

@@ -7,3 +7,14 @@ export interface LoadState {
   progress: number;
   errorMessage?: string;
 }
+
+export interface FaceExpressionState {
+  blink: number;
+  happySquint: number;
+  eyeLookX: number;
+  eyeLookY: number;
+  browRaise: number;
+  browTilt: number;
+  smile: number;
+  mouthOpen: number;
+}

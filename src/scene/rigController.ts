@@ -1,5 +1,9 @@
 import * as THREE from 'three';
-import type { InteractionMode, MovementMode } from '../types/hero';
+import type {
+  FaceExpressionState,
+  InteractionMode,
+  MovementMode,
+} from '../types/hero';
 
 interface BoneBinding {
   bone: THREE.Object3D;
@@ -16,6 +20,7 @@ export interface RigUpdateOutput {
   worldZ: number;
   liftY: number;
   heading: number;
+  expression: FaceExpressionState;
 }
 
 // Pre-allocated math helpers (zero GC allocations inside render loop)
@@ -148,6 +153,28 @@ export class TiaRigController {
   private spinImpulse = 0;
   private spinVel = 0;
   private baseRootY = 0;
+
+  // Live facial expression state (spontaneous blinks, gaze tracking, expressive brows & smile)
+  private blinkTimer = 1.9;
+  private blinkPhase = 0; // 0 = open, >0 = active blink cycle (0..1)
+  private doubleBlinkPending = false;
+  private smoothEyeLookX = 0;
+  private smoothEyeLookY = 0;
+  private smoothBrowRaise = 0.08;
+  private smoothBrowTilt = 0;
+  private smoothSmile = 0.55;
+  private smoothMouthOpen = 0.42;
+  private smoothHappySquint = 0;
+  private readonly expressionOut: FaceExpressionState = {
+    blink: 0,
+    happySquint: 0,
+    eyeLookX: 0,
+    eyeLookY: 0,
+    browRaise: 0.08,
+    browTilt: 0,
+    smile: 0.55,
+    mouthOpen: 0.42,
+  };
 
   public hasSkeleton = false;
 
@@ -290,6 +317,16 @@ export class TiaRigController {
     this.bounceVel = 0;
     this.spinImpulse = 0;
     this.spinVel = 0;
+    this.blinkTimer = 1.8;
+    this.blinkPhase = 0;
+    this.doubleBlinkPending = false;
+    this.smoothEyeLookX = 0;
+    this.smoothEyeLookY = 0;
+    this.smoothBrowRaise = 0.08;
+    this.smoothBrowTilt = 0;
+    this.smoothSmile = 0.55;
+    this.smoothMouthOpen = 0.42;
+    this.smoothHappySquint = 0;
     this.targetX = 0;
     this.targetZ = 0;
     this.hasUserWaypoint = false;
@@ -904,6 +941,117 @@ export class TiaRigController {
     const squash = 1 / Math.sqrt(Math.max(0.86, stretch));
     this.rootGroup.scale.set(squash, stretch, squash);
 
+    // 7. Live Expressive Face Animation (Eyebrows, Blinking, Cursor Eye-Gaze, Happy Squint & Dynamic Smile)
+    // Spontaneous natural blinking every 2.4–5.0s (with occasional cute double-blink!)
+    let blinkVal = 0;
+    if (this.blinkPhase > 0) {
+      // Fast natural blink (~0.19s total: snappy close, smooth open)
+      this.blinkPhase += safeDt / 0.19;
+      if (this.blinkPhase >= 1) {
+        this.blinkPhase = 0;
+        if (this.doubleBlinkPending) {
+          this.doubleBlinkPending = false;
+          this.blinkTimer = 0.14;
+        } else {
+          this.blinkTimer = 2.4 + Math.random() * 2.6;
+        }
+      } else {
+        const bp = this.blinkPhase;
+        blinkVal = bp < 0.42 ? smoothstep(0, 0.42, bp) : 1 - smoothstep(0.42, 1.0, bp);
+      }
+    } else {
+      this.blinkTimer -= safeDt;
+      if (this.blinkTimer <= 0) {
+        this.blinkPhase = 0.001;
+        this.doubleBlinkPending = Math.random() < 0.22;
+      }
+    }
+
+    // Eye gaze tracks cursor subtly ahead of head turn (+X is character-left, +Y is up)
+    const rawEyeX =
+      wave > 0.25
+        ? Math.sin(this.hiWavePhase * 0.5) * 0.12
+        : hasActiveCursor && !isOrbit
+          ? THREE.MathUtils.clamp(aimLat * 1.15, -1, 1)
+          : THREE.MathUtils.clamp(this.smoothCursorX * 0.65 + Math.sin(elapsed * 0.7) * 0.12, -0.85, 0.85);
+    const rawEyeY =
+      wave > 0.25
+        ? 0.14
+        : hasActiveCursor && !isOrbit
+          ? THREE.MathUtils.clamp(aimElev * 0.95, -0.85, 0.95)
+          : THREE.MathUtils.clamp(this.smoothCursorY * 0.5 + Math.sin(elapsed * 0.55) * 0.08, -0.7, 0.75);
+    this.smoothEyeLookX = THREE.MathUtils.damp(this.smoothEyeLookX, rawEyeX * motionScale, 15.0, safeDt);
+    this.smoothEyeLookY = THREE.MathUtils.damp(this.smoothEyeLookY, rawEyeY * motionScale, 15.0, safeDt);
+
+    // Expressive eyebrows: lift happily on Hi wave / bounce / hover / air-hop, tilt playfully when curious!
+    const joyBoost = Math.max(wave * 0.9, this.excitedEnergy * 1.0);
+    const playBoost = Math.max(maxReach * 0.65, this.airHopBlend * 0.85, this.hoverBlend * 0.55);
+    const targetBrowRaise = THREE.MathUtils.clamp(
+      0.06 +
+        joyBoost * 0.82 +
+        playBoost * 0.34 +
+        this.smoothEyeLookY * 0.18 +
+        Math.sin(elapsed * 1.35) * 0.04 * motionScale,
+      -0.35,
+      1.0,
+    );
+    const targetBrowTilt = THREE.MathUtils.clamp(
+      (hasActiveCursor && !isOrbit ? aimLat * 0.55 : 0) +
+        wave * 0.28 +
+        Math.sin(elapsed * 0.85) * 0.08 * (1 - w),
+      -0.85,
+      0.85,
+    );
+    this.smoothBrowRaise = THREE.MathUtils.damp(this.smoothBrowRaise, targetBrowRaise, 10.5, safeDt);
+    this.smoothBrowTilt = THREE.MathUtils.damp(this.smoothBrowTilt, targetBrowTilt, 9.5, safeDt);
+
+    // Happy smile-squint curves lower eyelids gently upward during Hi wave & delighted bounce!
+    const targetHappySquint = THREE.MathUtils.clamp(
+      wave * 0.36 + this.excitedEnergy * 0.52 + this.hoverBlend * 0.14,
+      0,
+      0.62,
+    );
+    this.smoothHappySquint = THREE.MathUtils.damp(
+      this.smoothHappySquint,
+      targetHappySquint * motionScale,
+      9.0,
+      safeDt,
+    );
+
+    // Dynamic mouth: warm soft smile at idle -> big bright joyful open grin on Hi wave, click bounce, or playful chase!
+    const targetSmile = THREE.MathUtils.clamp(
+      0.42 +
+        joyBoost * 0.56 +
+        this.hoverBlend * 0.30 +
+        maxReach * 0.24 +
+        this.airHopBlend * 0.22 +
+        Math.sin(elapsed * 1.1) * 0.04,
+      0.2,
+      1.0,
+    );
+    const targetMouthOpen = THREE.MathUtils.clamp(
+      0.16 +
+        wave * 0.72 +
+        this.excitedEnergy * 0.84 +
+        this.hoverBlend * 0.28 +
+        maxReach * 0.34 +
+        this.airHopBlend * 0.42 +
+        Math.max(0, Math.sin(elapsed * 1.5)) * 0.06,
+      0.0,
+      1.0,
+    );
+    this.smoothSmile = THREE.MathUtils.damp(this.smoothSmile, targetSmile, 8.5, safeDt);
+    this.smoothMouthOpen = THREE.MathUtils.damp(this.smoothMouthOpen, targetMouthOpen, 9.5, safeDt);
+
+    this.expressionOut.blink = blinkVal;
+    this.expressionOut.happySquint = this.smoothHappySquint;
+    this.expressionOut.eyeLookX = this.smoothEyeLookX;
+    this.expressionOut.eyeLookY = this.smoothEyeLookY;
+    this.expressionOut.browRaise = this.smoothBrowRaise;
+    this.expressionOut.browTilt = this.smoothBrowTilt;
+    this.expressionOut.smile = this.smoothSmile;
+    this.expressionOut.mouthOpen = this.smoothMouthOpen;
+
     return {
       excited: this.excitedEnergy,
       hoverBlend: this.hoverBlend,
@@ -912,6 +1060,7 @@ export class TiaRigController {
       worldZ: this.posZ,
       liftY,
       heading: this.heading,
+      expression: this.expressionOut,
     };
   }
 }
