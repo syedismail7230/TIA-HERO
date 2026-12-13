@@ -144,17 +144,17 @@ const ANATOMICAL_FUR_MASK_GLSL = /* glsl */ `
 float tiaComputeSmoothFaceMask(vec3 bindPos) {
   float ax = abs(bindPos.x);
 
-  // Generous smooth eye + eyelid socket zone
-  vec3 eyeDelta = vec3((ax - 0.095) / 0.092, (bindPos.y - 0.715) / 0.095, (bindPos.z - 0.205) / 0.13);
-  float eyeMask = 1.0 - smoothstep(0.58, 1.15, length(eyeDelta));
+  // Exact measured eye + eyelid socket zone (centered at |x|=0.133, y=0.676)
+  vec3 eyeDelta = vec3((ax - 0.133) / 0.070, (bindPos.y - 0.676) / 0.066, (bindPos.z - 0.195) / 0.13);
+  float eyeMask = 1.0 - smoothstep(0.68, 1.15, length(eyeDelta));
 
-  // Smooth koala nose zone
-  vec3 noseDelta = vec3(ax / 0.088, (bindPos.y - 0.648) / 0.095, (bindPos.z - 0.225) / 0.13);
-  float noseMask = 1.0 - smoothstep(0.60, 1.15, length(noseDelta));
+  // Exact measured plump koala nose zone (centered at x=0, y=0.625)
+  vec3 noseDelta = vec3(ax / 0.066, (bindPos.y - 0.625) / 0.074, (bindPos.z - 0.220) / 0.13);
+  float noseMask = 1.0 - smoothstep(0.68, 1.15, length(noseDelta));
 
-  // Smooth smile / lip zone
-  vec3 mouthDelta = vec3(ax / 0.115, (bindPos.y - 0.572) / 0.075, (bindPos.z - 0.21) / 0.12);
-  float mouthMask = 1.0 - smoothstep(0.60, 1.12, length(mouthDelta));
+  // Exact measured smile / muzzle lip zone (centered at x=0, y=0.535)
+  vec3 mouthDelta = vec3(ax / 0.108, (bindPos.y - 0.535) / 0.048, (bindPos.z - 0.205) / 0.13);
+  float mouthMask = 1.0 - smoothstep(0.65, 1.12, length(mouthDelta));
 
   return clamp(max(eyeMask, max(noseMask, mouthMask)), 0.0, 1.0);
 }
@@ -187,6 +187,185 @@ float tiaComputeFurLengthScale(vec3 bindPos) {
 }
 `;
 
+/**
+ * Analytical bind-space SDF facial polish (infinite resolution, zero polygon faceting or seams):
+ * - Perfectly round, glossy, symmetrical cartoon koala eyes with cerulean iris & crisp catchlights
+ * - Plump, baby-smooth rounded koala nose with subtle satin highlight & soft symmetrical nostrils
+ * - Silky-smooth curved happy smile with warm rosy interior & soft lip shading
+ */
+const SMOOTH_FACE_SDF_GLSL = /* glsl */ `
+vec3 tiaRefineSmoothFace(
+  vec3 bindPos,
+  vec3 linCol,
+  out float outEyeGlass,
+  out float outNoseSatin,
+  out float outSmileSmooth,
+  out float outCatchlight
+) {
+  outEyeGlass = 0.0;
+  outNoseSatin = 0.0;
+  outSmileSmooth = 0.0;
+  outCatchlight = 0.0;
+
+  float frontMask = smoothstep(0.10, 0.165, bindPos.z);
+  if (frontMask <= 0.001) return linCol;
+
+  float x = bindPos.x;
+  float y = bindPos.y;
+  float ax = abs(x);
+  vec3 col = linCol;
+
+  // Linear-space graded ivory muzzle & royal-cornflower fur bridge tones for seamless edge cleanup
+  vec3 creamLin = vec3(0.71, 0.73, 0.76);
+  vec3 blueBridgeLin = vec3(0.048, 0.165, 0.485);
+
+  // === 1. PERFECTLY ROUND SMOOTH GLOSSY EYES (|x|=0.133, y=0.676) ===
+  float ex = ax - 0.133;
+  float ey = y - 0.676;
+  float ca = 0.9982; // cos(0.06)
+  float sa = 0.0600; // sin(0.06)
+  float erx = ex * ca + ey * sa;
+  float ery = -ex * sa + ey * ca;
+
+  float eyeCleanD = length(vec2(erx / 0.072, ery / 0.068));
+  float eyeClean = (1.0 - smoothstep(0.84, 1.05, eyeCleanD)) * frontMask;
+
+  float rimOval = length(vec2(erx / 0.0585, ery / 0.0550));
+  float lashThick = mix(0.036, 0.108, smoothstep(-0.020, 0.036, ery));
+  float scleraOval = length(vec2(
+    erx / (0.0585 * (1.0 - lashThick)),
+    (ery + 0.0022) / (0.0550 * (1.0 - lashThick))
+  ));
+
+  if (eyeClean > 0.001) {
+    // Erase any jagged dark polygon corners outside our smooth round eyelid rim
+    float maxC = max(col.r, max(col.g, col.b));
+    float isDarkOld = 1.0 - smoothstep(0.04, 0.24, maxC);
+    float eraseOld = eyeClean * smoothstep(0.93, 1.03, rimOval) * isDarkOld;
+    col = mix(col, creamLin * 0.86, eraseOld);
+
+    float outerEyeMask = (1.0 - smoothstep(0.968, 1.015, rimOval)) * frontMask;
+    float innerScleraMask = (1.0 - smoothstep(0.962, 1.010, scleraOval)) * outerEyeMask;
+
+    // Smooth dark velvety lash/eyelid outline
+    col = mix(col, vec3(0.004, 0.005, 0.009), outerEyeMask);
+
+    // Glossy pearl-white sclera with gentle soft upper-eyelid shadow
+    float scleraShade = mix(0.68, 1.0, smoothstep(0.044, -0.018, ery));
+    col = mix(col, vec3(0.88, 0.90, 0.94) * scleraShade, innerScleraMask);
+
+    // Perfectly circular cerulean-cobalt iris & velvety black pupil
+    vec2 irisRel = vec2(ax - 0.125, y - 0.672);
+    float irisDist = length(irisRel);
+    float irisMask = (1.0 - smoothstep(0.0425, 0.0452, irisDist)) * innerScleraMask;
+    float pupilMask = (1.0 - smoothstep(0.0320, 0.0345, irisDist)) * innerScleraMask;
+
+    float irisGlow = smoothstep(0.0285, 0.0415, irisDist) * smoothstep(0.018, -0.036, irisRel.y);
+    vec3 irisCol = mix(vec3(0.003, 0.018, 0.085), vec3(0.048, 0.285, 0.79), irisGlow);
+    col = mix(col, irisCol, irisMask);
+    col = mix(col, vec3(0.0018, 0.0022, 0.0045), pupilMask);
+
+    // Crisp round glossy specular catchlights (same upper-right light angle on both eyes)
+    float eyeCenterX = x >= 0.0 ? 0.125 : -0.125;
+    vec2 spRel = vec2(x - eyeCenterX, y - 0.672);
+    float catchMain = 1.0 - smoothstep(0.0084, 0.0110, length(spRel - vec2(0.0138, 0.0158)));
+    float catchSub  = 1.0 - smoothstep(0.0038, 0.0056, length(spRel - vec2(-0.0150, -0.0142)));
+    float catchAmt = clamp(catchMain + catchSub * 0.55, 0.0, 1.0) * innerScleraMask;
+    col = mix(col, vec3(1.0), catchAmt);
+
+    outEyeGlass = innerScleraMask;
+    outCatchlight = catchAmt;
+  }
+
+  // === 2. PLUMP, BABY-SMOOTH ROUND KOALA NOSE (x=0, y=0.625) ===
+  float ny = y - 0.625;
+  float noseW = mix(0.0545, 0.0485, smoothstep(-0.045, 0.055, ny));
+  float nux = abs(ax / noseW);
+  float nuy = abs(ny / 0.0625);
+  float noseSdf = pow(pow(max(nux, 0.0001), 2.35) + pow(max(nuy, 0.0001), 2.35), 1.0 / 2.35);
+  float noseCleanZone = (1.0 - smoothstep(0.94, 1.24, noseSdf)) * frontMask;
+
+  if (noseCleanZone > 0.001) {
+    // Erase any jagged hexagonal dark corners outside our smooth rounded nose
+    float maxC = max(col.r, max(col.g, col.b));
+    float isDarkOldNose = 1.0 - smoothstep(0.05, 0.28, maxC);
+    float bgIsCream = smoothstep(0.642, 0.592, y);
+    vec3 patchCol = mix(blueBridgeLin, creamLin, bgIsCream);
+    float eraseFringe = noseCleanZone * smoothstep(0.96, 1.05, noseSdf) * isDarkOldNose;
+    col = mix(col, patchCol, eraseFringe);
+
+    float noseMask = (1.0 - smoothstep(0.968, 1.015, noseSdf)) * frontMask;
+    float domeHL = exp(-((ax / 0.030) * (ax / 0.030) + ((ny - 0.022) / 0.025) * ((ny - 0.022) / 0.025)));
+    float domeEdge = smoothstep(0.30, 1.0, noseSdf);
+    vec3 noseCol = mix(vec3(0.015, 0.017, 0.024), vec3(0.005, 0.006, 0.009), domeEdge);
+    noseCol += vec3(0.022, 0.025, 0.033) * domeHL;
+
+    // Two tiny, ultra-soft symmetrical curved nostril dimples
+    vec2 nostRel = vec2((ax - 0.021) / 0.011, (ny + 0.036 - (ax - 0.021) * 0.25) / 0.0075);
+    float nostril = 1.0 - smoothstep(0.50, 1.05, length(nostRel));
+    noseCol = mix(noseCol, vec3(0.0018, 0.0020, 0.0030), nostril * 0.80);
+
+    col = mix(col, noseCol, noseMask);
+    outNoseSatin = noseMask;
+  }
+
+  // === 3. SILKY-SMOOTH CURVED HAPPY SMILE (x in [-0.092..+0.092], y in [0.505..0.564]) ===
+  float smileZone =
+    (1.0 - smoothstep(0.088, 0.125, ax)) *
+    smoothstep(0.490, 0.510, y) *
+    (1.0 - smoothstep(0.568, 0.586, y)) *
+    frontMask;
+
+  if (smileZone > 0.001) {
+    float keepBelowNose = smoothstep(0.985, 1.05, noseSdf);
+
+    // Smoothly blend out jagged old polygonal mouth pixels back to soft ivory muzzle cream
+    float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+    float isOldMouth = (1.0 - smoothstep(0.32, 0.62, luma)) * smoothstep(0.570, 0.550, y + ax * 0.10);
+    float eraseMouth = smileZone * isOldMouth * keepBelowNose;
+    col = mix(col, creamLin * 0.96, eraseMouth);
+
+    float xn = clamp(ax / 0.092, 0.0, 1.3);
+    float upperLipY = 0.538 + 0.025 * (xn * xn);
+    float lowerLipY = 0.505 + 0.058 * pow(max(xn, 0.0001), 1.78);
+
+    float insideX = 1.0 - smoothstep(0.92, 1.02, xn);
+    float belowUpper = 1.0 - smoothstep(-0.0018, 0.0022, y - upperLipY);
+    float aboveLower = smoothstep(-0.0022, 0.0018, y - lowerLipY);
+    float openMouth = insideX * belowUpper * aboveLower * keepBelowNose * frontMask;
+
+    // Graceful tapered upper smile arc line
+    float upperLine =
+      (1.0 - smoothstep(0.0016, 0.0042, abs(y - upperLipY))) *
+      (1.0 - smoothstep(0.94, 1.05, xn)) *
+      keepBelowNose *
+      frontMask;
+
+    // Soft warm lower-lip cushion shade right beneath the smile
+    float lowerShade =
+      (1.0 - smoothstep(0.001, 0.0065, abs(y - lowerLipY))) *
+      insideX *
+      (1.0 - openMouth) *
+      frontMask *
+      0.26;
+
+    float tongueY = 0.524 - 0.012 * (xn * xn);
+    float tongueMask = (1.0 - smoothstep(-0.004, 0.006, y - tongueY)) * openMouth;
+    float mouthDepth = smoothstep(0.506, 0.542, y);
+    vec3 mouthCol = mix(vec3(0.33, 0.078, 0.090), vec3(0.10, 0.022, 0.028), mouthDepth);
+    mouthCol = mix(mouthCol, vec3(0.54, 0.165, 0.180), tongueMask * 0.85);
+
+    col = mix(col, mouthCol, openMouth);
+    col = mix(col, vec3(0.062, 0.020, 0.026), upperLine * 0.85);
+    col = mix(col, creamLin * 0.78, lowerShade);
+
+    outSmileSmooth = clamp(openMouth + upperLine, 0.0, 1.0);
+  }
+
+  return clamp(col, 0.0, 1.0);
+}
+`;
+
 export interface FurSystemHandle {
   update: (elapsed: number) => void;
   dispose: () => void;
@@ -197,7 +376,7 @@ const BASE_FUR_LENGTH = 0.019;
 
 /**
  * Upgrades the loaded Meshy koala SkinnedMesh with:
- * 1. Silky-smooth nose & eyes (zero normal-map bumpiness on facial features) + pillowy plush velvet base body
+ * 1. Analytical SDF-polished round glossy eyes, plump baby-smooth nose & smooth curved smile + plush velvet base body
  * 2. 7 fast, lightweight feathered alpha-blended skinned fur shells for an ultra-soft, high-FPS plush finish
  */
 export function attachPlushFurSystem(
@@ -241,7 +420,7 @@ export function attachPlushFurSystem(
       origMat.roughnessMap.anisotropy = maxAnisotropy;
     }
 
-    // 1. Base Mesh: rich medium cornflower-cobalt velvet body + baby-smooth nose & original eyes
+    // 1. Base Mesh: rich medium cornflower-cobalt velvet body + analytical smooth round eyes, nose & smile
     const basePhysicalMat = new THREE.MeshPhysicalMaterial({
       map: origMat.map,
       normalMap: origMat.normalMap,
@@ -251,7 +430,7 @@ export function attachPlushFurSystem(
       metalnessMap: origMat.metalnessMap,
       roughness: 0.94,
       metalness: 0.0,
-      envMapIntensity: 0.29,
+      envMapIntensity: 0.36,
       sheen: 0.56,
       sheenRoughness: 0.73,
       sheenColor: new THREE.Color(0x5b92e0),
@@ -274,6 +453,8 @@ export function attachPlushFurSystem(
         '\n' +
         ANATOMICAL_FUR_MASK_GLSL +
         '\n' +
+        SMOOTH_FACE_SDF_GLSL +
+        '\n' +
         shader.fragmentShader
           .replace(
             '#include <map_fragment>',
@@ -284,18 +465,29 @@ export function attachPlushFurSystem(
             float _smoothFaceZone = tiaComputeSmoothFaceMask(vBaseBindPos);
             diffuseColor.rgb = tiaGradeReferenceColor(diffuseColor.rgb, _tiaFurMask, _tiaBlueMask, _tiaDarkFeature);
             // Soft pillowy undercoat shading (gentle depth, zero harsh crunch)
-            diffuseColor.rgb *= mix(1.0, 0.88, _tiaFurMask * (1.0 - _smoothFaceZone * 0.6));`,
+            diffuseColor.rgb *= mix(1.0, 0.88, _tiaFurMask * (1.0 - _smoothFaceZone * 0.75));
+            // Analytical round, baby-smooth eyes, nose & smile
+            float _sdfEyeGlass = 0.0;
+            float _sdfNoseSatin = 0.0;
+            float _sdfSmileSmooth = 0.0;
+            float _sdfCatchlight = 0.0;
+            diffuseColor.rgb = tiaRefineSmoothFace(
+              vBaseBindPos,
+              diffuseColor.rgb,
+              _sdfEyeGlass,
+              _sdfNoseSatin,
+              _sdfSmileSmooth,
+              _sdfCatchlight
+            );`,
           )
           .replace(
             '#include <roughnessmap_fragment>',
             `#include <roughnessmap_fragment>
-            // Silky-smooth satin charcoal nose vs glossy marble-smooth eyes vs plush matte velvet body
-            float _noseZone = (1.0 - smoothstep(0.045, 0.095, abs(vBaseBindPos.x))) *
-                              smoothstep(0.57, 0.64, vBaseBindPos.y) *
-                              (1.0 - smoothstep(0.71, 0.78, vBaseBindPos.y)) *
-                              smoothstep(0.17, 0.23, vBaseBindPos.z);
-            float _darkRough = mix(0.14, 0.42, _noseZone);
-            roughnessFactor = mix(0.92, _darkRough, _tiaDarkFeature);`,
+            // Calibrated smooth surfaces: glossy glass eyes (0.06), satin nose (0.28), smooth smile (0.42), matte velvet fur (0.92)
+            float _baseRough = mix(0.92, 0.42, _tiaDarkFeature);
+            _baseRough = mix(_baseRough, 0.42, _sdfSmileSmooth);
+            _baseRough = mix(_baseRough, 0.28, _sdfNoseSatin);
+            roughnessFactor = mix(_baseRough, 0.06, _sdfEyeGlass);`,
           )
           .replace(
             '#include <metalnessmap_fragment>',
@@ -306,12 +498,19 @@ export function attachPlushFurSystem(
             '#include <normal_fragment_maps>',
             `vec3 _geomNormalSmooth = normal;
             #include <normal_fragment_maps>
-            // Flatten normal-map bumps completely on nose, eyes & mouth so they render baby-smooth!
-            float _flattenNormal = clamp(max(_smoothFaceZone, _tiaDarkFeature * 0.92), 0.0, 1.0);
+            // Flatten normal-map bumps 100% on eyes, nose & smile so they render baby-smooth!
+            float _sdfAnyFeature = clamp(_sdfEyeGlass + _sdfNoseSatin + _sdfSmileSmooth, 0.0, 1.0);
+            float _flattenNormal = clamp(max(max(_smoothFaceZone, _sdfAnyFeature), _tiaDarkFeature * 0.92), 0.0, 1.0);
             normal = normalize(mix(normal, _geomNormalSmooth, _flattenNormal));`,
+          )
+          .replace(
+            '#include <emissivemap_fragment>',
+            `#include <emissivemap_fragment>
+            // Keep eye catchlights crisp & sparkly from every viewing angle
+            totalEmissiveRadiance += vec3(0.38, 0.40, 0.44) * _sdfCatchlight;`,
           );
     };
-    basePhysicalMat.customProgramCacheKey = () => 'tia-soft-base-v7';
+    basePhysicalMat.customProgramCacheKey = () => 'tia-soft-base-sdf-v8';
     basePhysicalMat.needsUpdate = true;
     baseMesh.material = basePhysicalMat;
     disposables.push(basePhysicalMat);
