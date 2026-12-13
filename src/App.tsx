@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { TiaHeroCanvas } from './scene/TiaHeroCanvas';
 import type {
+  CursorGrabState,
   InteractionMode,
   LoadState,
   MovementMode,
@@ -101,6 +102,12 @@ export default function App() {
     visible: false,
     hoveringChar: false,
     pressed: false,
+    grabbed: false,
+    grabX: -100,
+    grabY: -100,
+    strain: 0,
+    pullX: 0,
+    pullY: 0,
   });
 
   const syncCursorTransform = useCallback(() => {
@@ -108,6 +115,19 @@ export default function App() {
     if (!el) return;
     const s = cursorStateRef.current;
     const half = CURSOR_SIZE * 0.5;
+    if (s.grabbed) {
+      // Lock cursor visual tightly inside his closed paw with subtle elastic tug resistance
+      const wobble = s.strain > 0.12 ? Math.sin(performance.now() * 0.06) * s.strain * 2.4 : 0;
+      const tugOffsetX = s.pullX * s.strain * 9 + wobble;
+      const tugOffsetY = s.pullY * s.strain * 9 - wobble * 0.5;
+      const drawX = s.grabX + tugOffsetX;
+      const drawY = s.grabY + tugOffsetY;
+      const rotDeg = s.pullX * s.strain * 14 + wobble * 2.0;
+      const scale = 0.88 + s.strain * 0.08;
+      el.style.opacity = '1';
+      el.style.transform = `translate3d(${drawX - half}px, ${drawY - half}px, 0) scale(${scale}) rotate(${rotDeg.toFixed(1)}deg)`;
+      return;
+    }
     const scale = s.pressed ? 0.86 : s.hoveringChar ? 1.14 : 1.0;
     el.style.opacity = s.visible ? '1' : '0';
     el.style.transform = `translate3d(${s.x - half}px, ${s.y - half}px, 0) scale(${scale})`;
@@ -139,8 +159,12 @@ export default function App() {
     };
 
     const hideCursor = () => {
-      cursorStateRef.current.visible = false;
       cursorStateRef.current.pressed = false;
+      if (cursorStateRef.current.grabbed) {
+        syncCursorTransform();
+        return;
+      }
+      cursorStateRef.current.visible = false;
       syncCursorTransform();
     };
 
@@ -202,6 +226,20 @@ export default function App() {
     [syncCursorTransform],
   );
 
+  const handleCursorGrabFrame = useCallback(
+    (state: CursorGrabState) => {
+      const s = cursorStateRef.current;
+      s.grabbed = state.grabbed;
+      s.grabX = state.screenX;
+      s.grabY = state.screenY;
+      s.strain = state.strain;
+      s.pullX = state.pullX;
+      s.pullY = state.pullY;
+      syncCursorTransform();
+    },
+    [syncCursorTransform],
+  );
+
   const mainBgClass = embedConfig.transparentBg
     ? 'bg-transparent'
     : 'bg-white';
@@ -234,6 +272,7 @@ export default function App() {
         onLoadStateChange={setLoadState}
         onHoverChange={handleHoverChange}
         onFloorWalkClick={handleFloorWalkClick}
+        onCursorGrabFrame={handleCursorGrabFrame}
       />
 
       {/* Minimalist Bottom Value Strip (hidden automatically in clean ?embed=1 hero mode) */}

@@ -21,6 +21,8 @@ export interface RigUpdateOutput {
   worldZ: number;
   liftY: number;
   heading: number;
+  isHoldingCursor: boolean;
+  holdingHand: 'left' | 'right';
   expression: FaceExpressionState;
   ears: EarMotionState;
 }
@@ -30,6 +32,8 @@ const _pivotEuler = new THREE.Euler(0, 0, 0, 'YXZ');
 const _pivotDeltaQuat = new THREE.Quaternion();
 const _localDeltaQuat = new THREE.Quaternion();
 const _pivotWorldQuatInv = new THREE.Quaternion();
+const _palmTmpA = new THREE.Vector3();
+const _palmTmpB = new THREE.Vector3();
 
 function normalizeAngle(angle: number): number {
   let a = angle;
@@ -87,6 +91,7 @@ export class TiaRigController {
   private leftArm: BoneBinding | null = null;
   private leftForeArm: BoneBinding | null = null;
   private leftHand: BoneBinding | null = null;
+  private leftMiddleFinger: BoneBinding | null = null;
   private leftFingers: BoneBinding[] = [];
 
   // Mixamo Right Arm (-X side)
@@ -94,6 +99,7 @@ export class TiaRigController {
   private rightArm: BoneBinding | null = null;
   private rightForeArm: BoneBinding | null = null;
   private rightHand: BoneBinding | null = null;
+  private rightMiddleFinger: BoneBinding | null = null;
   private rightFingers: BoneBinding[] = [];
 
   // Mixamo Left Leg (+X side)
@@ -181,6 +187,19 @@ export class TiaRigController {
   private topRightHappyBlend = 0;
   private wasTopRightHappy = false;
   private topRightDancePhase = 0;
+
+  // Mischievous cursor grab & runaway state
+  private isHoldingCursor = false;
+  private holdingHand: 'left' | 'right' = 'left';
+  private holdBlendL = 0;
+  private holdBlendR = 0;
+  private runawayTargetX = 1.4;
+  private runawayTargetZ = 0.08;
+  private runawayPauseTimer = 0;
+  private grabTugStrain = 0;
+  private grabPullX = 0;
+  private grabPullY = 0;
+  private escapeSurpriseEnergy = 0;
 
   // Coupled second-order spring-damper physics for realistic plush ears (flap, swivel, tilt)
   private earLFlap = 0;
@@ -279,7 +298,12 @@ export class TiaRigController {
     ];
     for (const name of leftFingerNames) {
       const b = bind(name);
-      if (b) this.leftFingers.push(b);
+      if (b) {
+        this.leftFingers.push(b);
+        if (name === 'mixamorigLeftHandMiddle1') {
+          this.leftMiddleFinger = b;
+        }
+      }
     }
 
     const rightFingerNames = [
@@ -294,7 +318,12 @@ export class TiaRigController {
     ];
     for (const name of rightFingerNames) {
       const b = bind(name);
-      if (b) this.rightFingers.push(b);
+      if (b) {
+        this.rightFingers.push(b);
+        if (name === 'mixamorigRightHandMiddle1') {
+          this.rightMiddleFinger = b;
+        }
+      }
     }
 
     this.leftUpLeg = bind('mixamorigLeftUpLeg');
@@ -415,6 +444,87 @@ export class TiaRigController {
     this.roamPauseTimer = Math.max(this.roamPauseTimer, 1.25);
   }
 
+  public isHolding(): boolean {
+    return this.isHoldingCursor;
+  }
+
+  public getHoldingHand(): 'left' | 'right' {
+    return this.holdingHand;
+  }
+
+  public isBusyForGrab(): boolean {
+    return (
+      this.hiWaveTimer > 0.1 ||
+      this.hiWaveBlend > 0.2 ||
+      this.headPatEnergy > 0.25 ||
+      this.noseBoopEnergy > 0.25 ||
+      this.bellyTickleEnergy > 0.25 ||
+      this.earTouchEnergy > 0.25 ||
+      this.escapeSurpriseEnergy > 0.3
+    );
+  }
+
+  public startCursorGrab(hand: 'left' | 'right'): void {
+    this.isHoldingCursor = true;
+    this.holdingHand = hand;
+    this.grabTugStrain = 0;
+    this.grabPullX = 0;
+    this.grabPullY = 0;
+    this.escapeSurpriseEnergy = 0;
+    this.runawayTargetX = this.posX >= 0 ? -1.44 : 1.44;
+    this.runawayTargetZ = THREE.MathUtils.clamp((Math.random() - 0.5) * 0.26, -0.16, 0.16);
+    this.runawayPauseTimer = 0.08;
+    // Mischievous catch hop & perky ear burst!
+    this.bounceVel = Math.max(this.bounceVel, 2.05);
+    this.earLFlapVel += 3.8;
+    this.earRFlapVel += 3.8;
+    this.earLTwistVel += 2.5;
+    this.earRTwistVel += 2.5;
+  }
+
+  public setGrabTug(strain: number, pullX: number, pullY: number): void {
+    this.grabTugStrain = THREE.MathUtils.clamp(strain, 0, 1);
+    this.grabPullX = THREE.MathUtils.clamp(pullX, -1, 1);
+    this.grabPullY = THREE.MathUtils.clamp(pullY, -1, 1);
+  }
+
+  public releaseCursorGrab(escapedByForce: boolean): void {
+    if (!this.isHoldingCursor) return;
+    this.isHoldingCursor = false;
+    this.grabTugStrain = 0;
+    this.grabPullX = 0;
+    this.grabPullY = 0;
+    if (escapedByForce) {
+      this.escapeSurpriseEnergy = 1.0;
+      this.bounceVel = Math.max(this.bounceVel, 1.55);
+      this.spinVel += (this.holdingHand === 'left' ? -1 : 1) * 1.35;
+      if (this.blinkPhase === 0) {
+        this.blinkPhase = 0.001;
+        this.doubleBlinkPending = false;
+      }
+      // Dramatic surprised ear flop & rebound!
+      this.earLFlapVel -= 4.2;
+      this.earRFlapVel -= 4.2;
+      this.earLTwistVel -= 3.0;
+      this.earRTwistVel -= 3.0;
+      this.roamPauseTimer = Math.max(this.roamPauseTimer, 1.0);
+    }
+  }
+
+  public getHandWorldPosition(side: 'left' | 'right', out: THREE.Vector3): boolean {
+    const handBinding = side === 'left' ? this.leftHand : this.rightHand;
+    if (!handBinding) return false;
+    handBinding.bone.getWorldPosition(_palmTmpA);
+    const midBinding = side === 'left' ? this.leftMiddleFinger : this.rightMiddleFinger;
+    if (midBinding) {
+      midBinding.bone.getWorldPosition(_palmTmpB);
+      out.copy(_palmTmpA).lerp(_palmTmpB, 0.58);
+    } else {
+      out.copy(_palmTmpA);
+    }
+    return true;
+  }
+
   public resetPose(): void {
     this.smoothCursorX = 0;
     this.smoothCursorY = 0;
@@ -462,6 +572,17 @@ export class TiaRigController {
     this.topRightHappyBlend = 0;
     this.wasTopRightHappy = false;
     this.topRightDancePhase = 0;
+    this.isHoldingCursor = false;
+    this.holdingHand = 'left';
+    this.holdBlendL = 0;
+    this.holdBlendR = 0;
+    this.runawayTargetX = 1.4;
+    this.runawayTargetZ = 0.08;
+    this.runawayPauseTimer = 0;
+    this.grabTugStrain = 0;
+    this.grabPullX = 0;
+    this.grabPullY = 0;
+    this.escapeSurpriseEnergy = 0;
     this.earLFlap = 0;
     this.earLFlapVel = 0;
     this.earLTwist = 0;
@@ -545,6 +666,21 @@ export class TiaRigController {
     this.noseBoopEnergy = THREE.MathUtils.damp(this.noseBoopEnergy, 0, 2.8, safeDt);
     this.bellyTickleEnergy = THREE.MathUtils.damp(this.bellyTickleEnergy, 0, 2.1, safeDt);
     this.earTouchEnergy = THREE.MathUtils.damp(this.earTouchEnergy, 0, 2.8, safeDt);
+    this.escapeSurpriseEnergy = THREE.MathUtils.damp(this.escapeSurpriseEnergy, 0, 2.6, safeDt);
+
+    this.holdBlendL = THREE.MathUtils.damp(
+      this.holdBlendL,
+      this.isHoldingCursor && this.holdingHand === 'left' ? 1 : 0,
+      14.0,
+      safeDt,
+    );
+    this.holdBlendR = THREE.MathUtils.damp(
+      this.holdBlendR,
+      this.isHoldingCursor && this.holdingHand === 'right' ? 1 : 0,
+      14.0,
+      safeDt,
+    );
+    const holdAny = Math.max(this.holdBlendL, this.holdBlendR);
 
     if (this.headPatEnergy > 0.02) {
       this.headPatPhase += safeDt * 6.4;
@@ -619,7 +755,45 @@ export class TiaRigController {
     const toCursorZ = this.smoothWorldCursorZ - this.posZ;
     const horizDistToCursor = Math.hypot(toCursorX, toCursorZ);
 
-    if (movementMode === 'seated') {
+    if (this.isHoldingCursor) {
+      // Mischievous runaway scamper: sprints to opposite sides of the stage clutching the stolen cursor!
+      const runMaxSpeed = 2.65;
+      const dx = this.runawayTargetX - this.posX;
+      const dz = this.runawayTargetZ - this.posZ;
+      const dist = Math.hypot(dx, dz);
+
+      if (this.runawayPauseTimer > 0) {
+        this.runawayPauseTimer -= safeDt;
+        // If user starts tugging while he pauses, immediately bolt to the other side!
+        if (this.grabTugStrain > 0.35 && dist < 0.3) {
+          this.runawayPauseTimer = 0;
+        }
+        const cheekyLookHeading = THREE.MathUtils.clamp(-this.posX * 0.28, -0.45, 0.45);
+        const angleErr = normalizeAngle(cheekyLookHeading - this.heading);
+        this.heading = normalizeAngle(
+          this.heading + angleErr * (1 - Math.exp(-9.5 * safeDt)),
+        );
+        desiredSpeed = 0;
+        if (this.runawayPauseTimer <= 0 && dist < 0.3) {
+          this.runawayTargetX = this.posX >= 0 ? -1.44 : 1.44;
+          this.runawayTargetZ = THREE.MathUtils.clamp((Math.random() - 0.5) * 0.28, -0.16, 0.16);
+        }
+      } else if (dist > 0.16) {
+        moveDirX = dx / dist;
+        moveDirZ = dz / dist;
+        const sprintRamp = smoothstep(0.10, 0.42, dist);
+        // Strictly front-facing 3/4 sprint profile so his cheeky grin & clutched cursor stay clearly visible!
+        const sprintHeading = THREE.MathUtils.clamp(Math.atan2(dx, 0.58), -1.04, 1.04);
+        const angleErr = normalizeAngle(sprintHeading - this.heading);
+        this.heading = normalizeAngle(
+          this.heading + angleErr * (1 - Math.exp(-11.5 * safeDt)),
+        );
+        desiredSpeed = runMaxSpeed * sprintRamp;
+      } else {
+        this.runawayPauseTimer = 0.5 + Math.random() * 0.45;
+        desiredSpeed = 0;
+      }
+    } else if (movementMode === 'seated') {
       this.targetX = 0;
       this.targetZ = 0;
       const dx = -this.posX;
@@ -840,7 +1014,7 @@ export class TiaRigController {
       (1 - smoothstep(0.2, 0.45, this.excitedEnergy)) * (1 - smoothstep(0.15, 0.5, this.hiWaveBlend));
 
     const baseWantReach =
-      movementMode !== 'seated' && hasActiveCursor && !isOrbit
+      movementMode !== 'seated' && hasActiveCursor && !isOrbit && !this.isHoldingCursor
         ? Math.max(chaseActivity, roamActivity) * exciteSuppression
         : 0;
 
@@ -855,6 +1029,7 @@ export class TiaRigController {
     const isCursorHighInAir =
       hasActiveCursor &&
       !isOrbit &&
+      !this.isHoldingCursor &&
       movementMode === 'chase' &&
       activeTimerFactor > 0.2 &&
       this.smoothWorldCursorY > 1.32 &&
@@ -902,7 +1077,16 @@ export class TiaRigController {
     const idleSway = Math.sin(elapsed * 0.95) * 0.016 * motionScale * (1 - w) * (1 - maxReach);
 
     const fallbackYaw = normalizeAngle(this.smoothCursorX * 0.48 - this.heading * 0.5);
-    const rawLookYaw = hasActiveCursor && !isOrbit ? aimLat * 0.86 : fallbackYaw;
+    const holdLookYaw =
+      holdAny > 0.01
+        ? THREE.MathUtils.clamp(-this.heading * 0.62 + (this.holdingHand === 'left' ? 0.14 : -0.14), -0.68, 0.68)
+        : 0;
+    const rawLookYaw =
+      holdAny > 0.5
+        ? holdLookYaw
+        : hasActiveCursor && !isOrbit
+          ? aimLat * 0.86
+          : fallbackYaw;
     const targetLookYaw = THREE.MathUtils.clamp(
       rawLookYaw * (1 - w * 0.15) + idleSway,
       -0.72,
@@ -912,10 +1096,13 @@ export class TiaRigController {
     const totalLookYaw = this.smoothLookYaw;
 
     const cursorPitch =
-      hasActiveCursor && !isOrbit
-        ? -aimElev * 0.56
-        : -this.smoothCursorY * 0.26;
+      holdAny > 0.5
+        ? -0.05 + this.grabTugStrain * 0.08
+        : hasActiveCursor && !isOrbit
+          ? -aimElev * 0.56
+          : -this.smoothCursorY * 0.26;
     const boopRecoilPitch = -Math.sin(Math.min(1, this.noseBoopEnergy) * Math.PI) * 0.22;
+    const escapeRecoilPitch = -this.escapeSurpriseEnergy * 0.18;
     const patLeanPitch = this.headPatEnergy * 0.14;
     const topRightJoyPitch = -this.topRightHappyBlend * 0.08;
     const targetLookPitch = THREE.MathUtils.clamp(
@@ -923,6 +1110,7 @@ export class TiaRigController {
         this.hoverBlend * 0.045 -
         this.excitedEnergy * 0.09 +
         boopRecoilPitch +
+        escapeRecoilPitch +
         patLeanPitch +
         topRightJoyPitch,
       -0.58,
@@ -1012,7 +1200,9 @@ export class TiaRigController {
       const hopReachBoost = this.airHopBlend * airHopWave * 0.07;
 
       // === LEFT ARM (+X side) ===
-      const leftWalkSwingY = -sinR * 0.24 * w;
+      const holdL = smoothstep(0, 1, this.holdBlendL);
+      const tugStrainL = holdL * this.grabTugStrain;
+      const leftWalkSwingY = -sinR * 0.24 * w * (1 - holdL * 0.85);
       const leftElev = THREE.MathUtils.clamp(
         aimElev * 0.34 + 0.02 + grabL * 0.06 + hopReachBoost * 0.6,
         -0.34,
@@ -1025,52 +1215,88 @@ export class TiaRigController {
         0.16,
       );
 
-      const lShoulderZ = THREE.MathUtils.lerp(
+      const baseLShoulderZ = THREE.MathUtils.lerp(
         -0.06 + armBreath * 0.2 + this.excitedEnergy * 0.04,
         THREE.MathUtils.clamp(leftElev * 0.10, -0.04, 0.04),
         reachL,
       );
+      const lShoulderZ = THREE.MathUtils.lerp(baseLShoulderZ, 0.02 + tugStrainL * 0.04, holdL);
 
-      // Standing (reach=0) preserved EXACTLY as approved: arm=[1.00, -0.21, -0.65], fore=[1.00, 0.06, 0], hand=[0.56, -0.50, 0]
-      // Raised (reach=1): unwinds Rx -> 0 so open grey palm pad faces forward (+Z) & stays well clear of cheeks!
-      const lArmRx = THREE.MathUtils.lerp(1.0, 0.0, reachL);
-      const lArmRy = THREE.MathUtils.lerp(-0.21 + leftWalkSwingY, leftReachYaw, reachL);
+      // Standing (reach=0) preserved EXACTLY as approved;
+      // Holding cursor (holdL=1): arm held proudly out & forward with curled paw clutching the cursor!
+      const holdLArmRz = 0.06 + Math.sin(phaseL) * 0.04 * w + this.grabPullY * tugStrainL * 0.16;
+      const holdLArmRy = -0.18 + this.grabPullX * tugStrainL * 0.16;
+      const holdLForeRy = 0.24 - tugStrainL * 0.12;
+      const holdLForeRz = 0.14 + this.grabPullY * tugStrainL * 0.10;
+
+      const lArmRx = THREE.MathUtils.lerp(THREE.MathUtils.lerp(1.0, 0.0, reachL), 0.12, holdL);
+      const lArmRy = THREE.MathUtils.lerp(
+        THREE.MathUtils.lerp(-0.21 + leftWalkSwingY, leftReachYaw, reachL),
+        holdLArmRy,
+        holdL,
+      );
       const lArmRz = THREE.MathUtils.lerp(
-        -0.65 + armBreath + hoverLift + this.excitedEnergy * 0.08,
-        leftElev,
-        reachL,
+        THREE.MathUtils.lerp(
+          -0.65 + armBreath + hoverLift + this.excitedEnergy * 0.08,
+          leftElev,
+          reachL,
+        ),
+        holdLArmRz,
+        holdL,
       );
 
-      const lForeRx = THREE.MathUtils.lerp(1.0, 0.0, reachL);
+      const lForeRx = THREE.MathUtils.lerp(THREE.MathUtils.lerp(1.0, 0.0, reachL), 0.18, holdL);
       const lForeRy = THREE.MathUtils.lerp(
-        0.06 - Math.max(0, sinR) * 0.12 * w,
-        0.12 - Math.max(0, -grabL) * 0.06,
-        reachL,
+        THREE.MathUtils.lerp(
+          0.06 - Math.max(0, sinR) * 0.12 * w,
+          0.12 - Math.max(0, -grabL) * 0.06,
+          reachL,
+        ),
+        holdLForeRy,
+        holdL,
       );
-      const lForeRz = THREE.MathUtils.lerp(0.0, 0.12 + grabL * 0.06, reachL);
+      const lForeRz = THREE.MathUtils.lerp(
+        THREE.MathUtils.lerp(0.0, 0.12 + grabL * 0.06, reachL),
+        holdLForeRz,
+        holdL,
+      );
 
-      const lHandRx = THREE.MathUtils.lerp(0.56, 0.0, reachL);
-      const lHandRy = THREE.MathUtils.lerp(-0.5, 0.04 - Math.max(0, -grabL) * 0.06, reachL);
-      const lHandRz = THREE.MathUtils.lerp(0.0, 0.08 + grabL * 0.06, reachL);
+      const lHandRx = THREE.MathUtils.lerp(THREE.MathUtils.lerp(0.56, 0.0, reachL), 0.15, holdL);
+      const lHandRy = THREE.MathUtils.lerp(
+        THREE.MathUtils.lerp(-0.5, 0.04 - Math.max(0, -grabL) * 0.06, reachL),
+        0.10,
+        holdL,
+      );
+      const lHandRz = THREE.MathUtils.lerp(
+        THREE.MathUtils.lerp(0.0, 0.08 + grabL * 0.06, reachL),
+        0.08 + Math.sin(elapsed * 22) * 0.03 * tugStrainL,
+        holdL,
+      );
 
       applyCharacterDelta(this.leftShoulder, 0, 0, lShoulderZ, 'ZYX');
       applyCharacterDelta(this.leftArm, lArmRx, lArmRy, lArmRz, 'ZYX');
       applyCharacterDelta(this.leftForeArm, lForeRx, lForeRy, lForeRz, 'ZYX');
       applyCharacterDelta(this.leftHand, lHandRx, lHandRy, lHandRz, 'ZYX');
 
-      // Softly curled fingers at rest -> cute open splayed paws when raised (gentle playful flex on grab beat)
-      const lFingerCurl = THREE.MathUtils.lerp(0.28, 0.04 + Math.max(0, -grabL) * 0.22, reachL);
+      // Fingers clamp tightly around the cursor when holding!
+      const lFingerCurl = THREE.MathUtils.lerp(
+        THREE.MathUtils.lerp(0.28, 0.04 + Math.max(0, -grabL) * 0.22, reachL),
+        0.78 + tugStrainL * 0.14,
+        holdL,
+      );
       for (let i = 0; i < this.leftFingers.length; i++) {
         applyCharacterDelta(this.leftFingers[i], 0, -lFingerCurl, 0, 'ZYX');
       }
 
       // === RIGHT ARM (-X side, exact YZ-plane mirror: Rx same sign, Ry & Rz flipped!) ===
-      const rightReach = reachR * (1 - wave);
+      const holdR = smoothstep(0, 1, this.holdBlendR);
+      const tugStrainR = holdR * this.grabTugStrain;
+      const rightReach = reachR * (1 - wave) * (1 - holdR);
       // Wide-clear wave swing: hand & fingertips stay 9-18cm clear of head/cheeks across full wave cycle
       const waveSwing = Math.sin(this.hiWavePhase);
       const waveForeFlutter = wave * waveSwing * 0.22;
       const waveHandFlutter = wave * waveSwing * 0.26;
-      const rightWalkSwingY = sinL * 0.24 * w * (1 - wave);
+      const rightWalkSwingY = sinL * 0.24 * w * (1 - wave) * (1 - holdR * 0.85);
 
       const rightElev = THREE.MathUtils.clamp(
         aimElev * 0.34 + 0.02 + grabR * 0.06 + hopReachBoost * 0.6,
@@ -1086,47 +1312,93 @@ export class TiaRigController {
 
       const baseRightShoulderZ = THREE.MathUtils.lerp(0.06 - armBreath * 0.2, 0.02, wave);
       const rShoulderZ = THREE.MathUtils.lerp(
-        baseRightShoulderZ,
-        THREE.MathUtils.clamp(-rightElev * 0.10, -0.04, 0.04),
-        rightReach,
+        THREE.MathUtils.lerp(
+          baseRightShoulderZ,
+          THREE.MathUtils.clamp(-rightElev * 0.10, -0.04, 0.04),
+          rightReach,
+        ),
+        -0.02 - tugStrainR * 0.04,
+        holdR,
       );
+
+      const holdRArmRz = -0.06 - Math.sin(phaseR) * 0.04 * w - this.grabPullY * tugStrainR * 0.16;
+      const holdRArmRy = 0.18 + this.grabPullX * tugStrainR * 0.16;
+      const holdRForeRy = -0.24 + tugStrainR * 0.12;
+      const holdRForeRz = -0.14 - this.grabPullY * tugStrainR * 0.10;
 
       // Standing (reach=0, wave=0) preserved EXACTLY as approved;
       // Hi Wave (wave=1): arm held comfortably out & slightly forward, open palm waving completely clear of head!
-      const rArmRx = THREE.MathUtils.lerp(THREE.MathUtils.lerp(1.0, 0.0, wave), 0.0, rightReach);
+      // Holding cursor (holdR=1): arm held proudly out & forward with curled paw clutching the cursor!
+      const rArmRx = THREE.MathUtils.lerp(
+        THREE.MathUtils.lerp(THREE.MathUtils.lerp(1.0, 0.0, wave), 0.0, rightReach),
+        0.12,
+        holdR,
+      );
       const rArmRy = THREE.MathUtils.lerp(
-        THREE.MathUtils.lerp(0.21 + rightWalkSwingY, 0.14, wave),
-        rightReachYaw,
-        rightReach,
+        THREE.MathUtils.lerp(
+          THREE.MathUtils.lerp(0.21 + rightWalkSwingY, 0.14, wave),
+          rightReachYaw,
+          rightReach,
+        ),
+        holdRArmRy,
+        holdR,
       );
       const rArmRz = THREE.MathUtils.lerp(
-        THREE.MathUtils.lerp(0.65 - armBreath - hoverLift, -0.02, wave),
-        -rightElev,
-        rightReach,
+        THREE.MathUtils.lerp(
+          THREE.MathUtils.lerp(0.65 - armBreath - hoverLift, -0.02, wave),
+          -rightElev,
+          rightReach,
+        ),
+        holdRArmRz,
+        holdR,
       );
 
-      const rForeRx = THREE.MathUtils.lerp(THREE.MathUtils.lerp(1.0, 0.0, wave), 0.0, rightReach);
+      const rForeRx = THREE.MathUtils.lerp(
+        THREE.MathUtils.lerp(THREE.MathUtils.lerp(1.0, 0.0, wave), 0.0, rightReach),
+        0.18,
+        holdR,
+      );
       const rForeRy = THREE.MathUtils.lerp(
-        THREE.MathUtils.lerp(-0.06 + Math.max(0, sinL) * 0.12 * w, 0.06, wave),
-        -0.12 + Math.max(0, -grabR) * 0.06,
-        rightReach,
+        THREE.MathUtils.lerp(
+          THREE.MathUtils.lerp(-0.06 + Math.max(0, sinL) * 0.12 * w, 0.06, wave),
+          -0.12 + Math.max(0, -grabR) * 0.06,
+          rightReach,
+        ),
+        holdRForeRy,
+        holdR,
       );
       const rForeRz = THREE.MathUtils.lerp(
-        THREE.MathUtils.lerp(0.0, -0.04 + waveForeFlutter, wave),
-        -0.12 - grabR * 0.06,
-        rightReach,
+        THREE.MathUtils.lerp(
+          THREE.MathUtils.lerp(0.0, -0.04 + waveForeFlutter, wave),
+          -0.12 - grabR * 0.06,
+          rightReach,
+        ),
+        holdRForeRz,
+        holdR,
       );
 
-      const rHandRx = THREE.MathUtils.lerp(THREE.MathUtils.lerp(0.56, 0.0, wave), 0.0, rightReach);
+      const rHandRx = THREE.MathUtils.lerp(
+        THREE.MathUtils.lerp(THREE.MathUtils.lerp(0.56, 0.0, wave), 0.0, rightReach),
+        0.15,
+        holdR,
+      );
       const rHandRy = THREE.MathUtils.lerp(
-        THREE.MathUtils.lerp(0.5, 0.04, wave),
-        -0.04 + Math.max(0, -grabR) * 0.06,
-        rightReach,
+        THREE.MathUtils.lerp(
+          THREE.MathUtils.lerp(0.5, 0.04, wave),
+          -0.04 + Math.max(0, -grabR) * 0.06,
+          rightReach,
+        ),
+        -0.10,
+        holdR,
       );
       const rHandRz = THREE.MathUtils.lerp(
-        THREE.MathUtils.lerp(0.0, -0.05 + waveHandFlutter, wave),
-        -0.08 - grabR * 0.06,
-        rightReach,
+        THREE.MathUtils.lerp(
+          THREE.MathUtils.lerp(0.0, -0.05 + waveHandFlutter, wave),
+          -0.08 - grabR * 0.06,
+          rightReach,
+        ),
+        -0.08 - Math.sin(elapsed * 22) * 0.03 * tugStrainR,
+        holdR,
       );
 
       applyCharacterDelta(this.rightShoulder, 0, 0, rShoulderZ, 'ZYX');
@@ -1135,9 +1407,13 @@ export class TiaRigController {
       applyCharacterDelta(this.rightHand, rHandRx, rHandRy, rHandRz, 'ZYX');
 
       const rFingerCurl = THREE.MathUtils.lerp(
-        0.28 * (1 - wave) + 0.02 * wave,
-        0.04 + Math.max(0, -grabR) * 0.24,
-        rightReach,
+        THREE.MathUtils.lerp(
+          0.28 * (1 - wave) + 0.02 * wave,
+          0.04 + Math.max(0, -grabR) * 0.24,
+          rightReach,
+        ),
+        0.78 + tugStrainR * 0.14,
+        holdR,
       );
       for (let i = 0; i < this.rightFingers.length; i++) {
         applyCharacterDelta(this.rightFingers[i], 0, rFingerCurl, 0, 'ZYX');
@@ -1241,18 +1517,21 @@ export class TiaRigController {
     this.smoothEyeLookX = THREE.MathUtils.damp(this.smoothEyeLookX, rawEyeX * motionScale, 15.0, safeDt);
     this.smoothEyeLookY = THREE.MathUtils.damp(this.smoothEyeLookY, rawEyeY * motionScale, 15.0, safeDt);
 
-    // Expressive eyebrows: lift happily on top-right joy, Hi wave, nose boop, bounce, or tickle; tilt on ear touch!
+    // Expressive eyebrows: lift happily on top-right joy, Hi wave, nose boop, cursor grab, bounce, or tickle; tilt on ear touch!
     const joyBoost = Math.max(
       wave * 0.9,
       this.excitedEnergy * 1.0,
       topRightJoy * 0.96,
       this.bellyTickleEnergy * 0.95,
+      holdAny * 0.85,
     );
     const playBoost = Math.max(maxReach * 0.65, this.airHopBlend * 0.85, this.hoverBlend * 0.55);
     const targetBrowRaise = THREE.MathUtils.clamp(
       0.06 +
         joyBoost * 0.82 +
         this.noseBoopEnergy * 0.92 +
+        this.escapeSurpriseEnergy * 0.95 +
+        holdAny * this.grabTugStrain * 0.28 +
         playBoost * 0.34 -
         this.headPatEnergy * 0.14 +
         this.smoothEyeLookY * 0.18 +
@@ -1260,9 +1539,11 @@ export class TiaRigController {
       -0.35,
       1.0,
     );
+    const cheekyHoldTilt = holdAny * (this.holdingHand === 'left' ? 0.42 : -0.42);
     const targetBrowTilt = THREE.MathUtils.clamp(
       (hasActiveCursor && !isOrbit ? aimLat * 0.55 : 0) +
         wave * 0.28 +
+        cheekyHoldTilt +
         this.earTouchEnergy * this.earTouchSide * 0.72 +
         Math.sin(elapsed * 0.85) * 0.08 * (1 - w),
       -0.88,
@@ -1271,14 +1552,15 @@ export class TiaRigController {
     this.smoothBrowRaise = THREE.MathUtils.damp(this.smoothBrowRaise, targetBrowRaise, 10.5, safeDt);
     this.smoothBrowTilt = THREE.MathUtils.damp(this.smoothBrowTilt, targetBrowTilt, 9.5, safeDt);
 
-    // Happy smile-squint curves lower eyelids gently upward during head-pat bliss, top-right joy, tickle & bounce!
+    // Happy smile-squint curves lower eyelids gently upward during head-pat bliss, top-right joy, cheeky runaway, tickle & bounce!
     const targetHappySquint = THREE.MathUtils.clamp(
       Math.max(
         wave * 0.36 + this.excitedEnergy * 0.52 + this.hoverBlend * 0.14,
         this.headPatEnergy * 0.86,
         topRightJoy * 0.58,
         this.bellyTickleEnergy * 0.68,
-      ),
+        holdAny * (0.44 - this.grabTugStrain * 0.22),
+      ) * (1 - this.escapeSurpriseEnergy * 0.85),
       0,
       0.86,
     );
@@ -1289,16 +1571,17 @@ export class TiaRigController {
       safeDt,
     );
 
-    // Dynamic mouth: warm soft smile at idle -> bright joyful open grin on top-right joy, tickle, wave, or playful chase!
+    // Dynamic mouth: warm soft smile at idle -> bright joyful open grin on top-right joy, runaway grab, tickle, wave, or playful chase!
     const targetSmile = THREE.MathUtils.clamp(
-      0.42 +
+      (0.42 +
         joyBoost * 0.58 +
         this.headPatEnergy * 0.44 +
         this.noseBoopEnergy * 0.24 +
         this.hoverBlend * 0.30 +
         maxReach * 0.24 +
         this.airHopBlend * 0.22 +
-        Math.sin(elapsed * 1.1) * 0.04,
+        Math.sin(elapsed * 1.1) * 0.04) *
+        (1 - this.escapeSurpriseEnergy * 0.52),
       0.2,
       1.0,
     );
@@ -1308,6 +1591,8 @@ export class TiaRigController {
         this.excitedEnergy * 0.84 +
         topRightJoy * 0.78 +
         this.bellyTickleEnergy * 0.88 +
+        holdAny * (0.64 - this.grabTugStrain * 0.24) +
+        this.escapeSurpriseEnergy * 0.55 +
         this.hoverBlend * 0.28 +
         maxReach * 0.34 +
         this.airHopBlend * 0.42 -
@@ -1319,13 +1604,14 @@ export class TiaRigController {
     this.smoothSmile = THREE.MathUtils.damp(this.smoothSmile, targetSmile, 8.5, safeDt);
     this.smoothMouthOpen = THREE.MathUtils.damp(this.smoothMouthOpen, targetMouthOpen, 9.5, safeDt);
 
-    // Soft rosy cheek blush on head-pat, nose-boop, belly-tickle, ear-touch, or top-right joy!
+    // Soft rosy cheek blush on head-pat, nose-boop, belly-tickle, ear-touch, runaway mischief, or top-right joy!
     const targetBlush = THREE.MathUtils.clamp(
       Math.max(
         this.headPatEnergy * 0.84,
         this.noseBoopEnergy * 0.88,
         this.bellyTickleEnergy * 0.76,
         topRightJoy * 0.64,
+        holdAny * 0.52,
         this.earTouchEnergy * 0.42,
       ),
       0,
@@ -1386,8 +1672,9 @@ export class TiaRigController {
       this.noseBoopEnergy * 0.22 +
       this.excitedEnergy * 0.10 +
       this.airHopBlend * 0.14 +
+      holdAny * (0.18 - this.grabTugStrain * 0.26) +
       topRightEarBounce;
-    const cozyDroop = this.headPatEnergy * 0.24;
+    const cozyDroop = this.headPatEnergy * 0.24 + this.escapeSurpriseEnergy * 0.18;
 
     const targetLFlap = THREE.MathUtils.clamp(
       (subtleBreathEar + moodPerk - cozyDroop + listenLeft * 0.45 + tickleEarWave) * motionScale,
@@ -1486,13 +1773,15 @@ export class TiaRigController {
     this.earsOut.rightPitch = this.earRPitch;
 
     return {
-      excited: Math.max(this.excitedEnergy, topRightJoy * 0.65),
+      excited: Math.max(this.excitedEnergy, topRightJoy * 0.65, holdAny * 0.55),
       hoverBlend: this.hoverBlend,
       walkBlend: this.walkBlend,
       worldX: this.posX,
       worldZ: this.posZ,
       liftY,
       heading: this.heading,
+      isHoldingCursor: this.isHoldingCursor,
+      holdingHand: this.holdingHand,
       expression: this.expressionOut,
       ears: this.earsOut,
     };

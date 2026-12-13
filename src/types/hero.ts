@@ -31,3 +31,13 @@ export interface EarMotionState {
   rightPitch: number;
 }
 
+export interface CursorGrabState {
+  grabbed: boolean;
+  screenX: number;
+  screenY: number;
+  strain: number;
+  pullX: number;
+  pullY: number;
+}
+
+

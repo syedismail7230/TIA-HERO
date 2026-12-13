@@ -6,6 +6,7 @@ import { attachPlushFurSystem, type FurSystemHandle } from './furSystem';
 import { TiaRigController } from './rigController';
 import { StudioStage } from './studioStage';
 import type {
+  CursorGrabState,
   InteractionMode,
   InteractionZone,
   LoadState,
@@ -20,18 +21,20 @@ export interface TiaHeroCanvasProps {
   onLoadStateChange: (state: LoadState) => void;
   onHoverChange: (hovering: boolean) => void;
   onFloorWalkClick: () => void;
+  onCursorGrabFrame?: (state: CursorGrabState) => void;
 }
 
 // Pre-allocated math helpers outside render loop (zero GC)
 const _camTargetPos = new THREE.Vector3();
 const _camTargetLook = new THREE.Vector3();
 const _rayMouse = new THREE.Vector2();
-const _groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
 const _airPlane = new THREE.Plane();
 const _airPlaneNormal = new THREE.Vector3();
 const _airPlaneOrigin = new THREE.Vector3();
 const _airHit = new THREE.Vector3();
-const _floorHit = new THREE.Vector3();
+const _handWorldL = new THREE.Vector3();
+const _handWorldR = new THREE.Vector3();
+const _handProj = new THREE.Vector3();
 
 function detectSoftwareGl(): boolean {
   const gl = document.createElement('canvas').getContext('webgl2');
@@ -51,6 +54,7 @@ export function TiaHeroCanvas({
   onLoadStateChange,
   onHoverChange,
   onFloorWalkClick,
+  onCursorGrabFrame,
 }: TiaHeroCanvasProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
 
@@ -60,6 +64,7 @@ export function TiaHeroCanvas({
     onLoadStateChange,
     onHoverChange,
     onFloorWalkClick,
+    onCursorGrabFrame,
   });
   propsRef.current = {
     interactionMode,
@@ -67,6 +72,7 @@ export function TiaHeroCanvas({
     onLoadStateChange,
     onHoverChange,
     onFloorWalkClick,
+    onCursorGrabFrame,
   };
 
   const rigRef = useRef<TiaRigController | null>(null);
@@ -84,6 +90,14 @@ export function TiaHeroCanvas({
     if (resetSignal > 0) {
       rigRef.current?.resetPose();
       resetCameraFnRef.current?.();
+      propsRef.current.onCursorGrabFrame?.({
+        grabbed: false,
+        screenX: 0,
+        screenY: 0,
+        strain: 0,
+        pullX: 0,
+        pullY: 0,
+      });
     }
   }, [resetSignal]);
 
@@ -163,14 +177,37 @@ export function TiaHeroCanvas({
     let cursorWorldY = 1.1;
     let cursorWorldZ = 0.35;
     let hasActiveCursor = false;
+    let isMousePointer = false;
     let isHovering = false;
     let lastRaycastMs = 0;
     let lastPointerClientX = 0;
     let lastPointerClientY = 0;
+    let lastPointerMoveMs = 0;
+    let recentPointerSpeed = 0;
     let hasLastPointerClient = false;
     let hoveredZone: InteractionZone | null = null;
     let petStrokeAccum = 0;
     let lastPetTriggerMs = 0;
+
+    // Cursor grab & forceful break-free state
+    let catchProximityTimer = 0;
+    let catchCooldown = 2.6; // Let initial Hi wave finish cleanly before grabbing
+    let holdElapsed = 0;
+    let breakFreeMeter = 0;
+    let gentlePullTension = 0;
+    let tugPullX = 0;
+    let tugPullY = 0;
+    let wasEmittingGrab = false;
+    const forceSamples: Array<{ t: number; dist: number; dx: number; dy: number }> = [];
+    const grabOut: CursorGrabState = {
+      grabbed: false,
+      screenX: 0,
+      screenY: 0,
+      strain: 0,
+      pullX: 0,
+      pullY: 0,
+    };
+
     let pointerDownPos = { x: 0, y: 0 };
     let isUserOrbiting = false;
     let modelLoaded = false;
@@ -399,17 +436,94 @@ export function TiaHeroCanvas({
       }
     };
 
+    const emitGrabReleased = () => {
+      if (!wasEmittingGrab) return;
+      wasEmittingGrab = false;
+      grabOut.grabbed = false;
+      grabOut.strain = 0;
+      grabOut.pullX = 0;
+      grabOut.pullY = 0;
+      propsRef.current.onCursorGrabFrame?.(grabOut);
+    };
+
     const onPointerMove = (e: PointerEvent) => {
-      const stepDist = hasLastPointerClient
-        ? Math.hypot(e.clientX - lastPointerClientX, e.clientY - lastPointerClientY)
-        : 0;
+      isMousePointer = e.pointerType === 'mouse';
+      const now = performance.now();
+      const dxPx = hasLastPointerClient ? e.clientX - lastPointerClientX : 0;
+      const dyPx = hasLastPointerClient ? e.clientY - lastPointerClientY : 0;
+      const stepDist = Math.hypot(dxPx, dyPx);
+      const stepDt = hasLastPointerClient ? Math.max(0.004, (now - lastPointerMoveMs) / 1000) : 0.016;
+      const instSpeed = stepDist / stepDt;
+      recentPointerSpeed = recentPointerSpeed * 0.55 + instSpeed * 0.45;
+
       lastPointerClientX = e.clientX;
       lastPointerClientY = e.clientY;
+      lastPointerMoveMs = now;
       hasLastPointerClient = true;
 
       updatePointerFromEvent(e.clientX, e.clientY);
 
-      const now = performance.now();
+      // While the koala is clutching the cursor, measure tug direction & require truly FORCEFUL movement to break free!
+      const rig = rigRef.current;
+      if (rig?.isHolding()) {
+        if (stepDist > 0.5) {
+          const ndx = dxPx / stepDist;
+          const ndy = dyPx / stepDist;
+          tugPullX = tugPullX * 0.45 + ndx * 0.55;
+          tugPullY = tugPullY * 0.45 + ndy * 0.55;
+          // Gentle mouse movement creates tactile elastic resistance without ever releasing the cursor
+          gentlePullTension = Math.min(1, gentlePullTension + Math.min(stepDist / 110, 0.28));
+
+          // Record into 180ms sliding window so single-event timestamp jitter can NEVER cause a false release!
+          forceSamples.push({ t: now, dist: stepDist, dx: dxPx, dy: dyPx });
+          const cutoff180 = now - 180;
+          while (forceSamples.length > 0 && forceSamples[0].t < cutoff180) {
+            forceSamples.shift();
+          }
+
+          if (holdElapsed > 0.35) {
+            const cutoff120 = now - 120;
+            let net120X = 0;
+            let net120Y = 0;
+            let path180 = 0;
+            let reversals = 0;
+            let prevDx = 0;
+            let prevDy = 0;
+            let hasPrevDir = false;
+
+            for (let i = 0; i < forceSamples.length; i++) {
+              const s = forceSamples[i];
+              path180 += s.dist;
+              if (s.t >= cutoff120) {
+                net120X += s.dx;
+                net120Y += s.dy;
+              }
+              if (s.dist > 6) {
+                const ux = s.dx / s.dist;
+                const uy = s.dy / s.dist;
+                if (hasPrevDir && prevDx * ux + prevDy * uy < -0.35) {
+                  reversals++;
+                }
+                prevDx = ux;
+                prevDy = uy;
+                hasPrevDir = true;
+              }
+            }
+
+            const net120 = Math.hypot(net120X, net120Y);
+            // 1. Forceful hard yank/whip (> 340px sustained net travel inside 120ms)
+            if (net120 > 340) {
+              breakFreeMeter = Math.min(1.15, breakFreeMeter + ((net120 - 340) / 260) * 0.34);
+            }
+            // 2. Vigorous rapid shake back-and-forth (> 460px path inside 180ms with direction reversal)
+            if (path180 > 460 && reversals >= 1) {
+              breakFreeMeter = Math.min(1.15, breakFreeMeter + ((path180 - 460) / 320) * 0.36);
+            }
+          }
+        }
+        return;
+      }
+
       if (now - lastRaycastMs < 8 || !modelLoaded) return;
       lastRaycastMs = now;
 
@@ -466,12 +580,18 @@ export function TiaHeroCanvas({
     };
 
     const onPointerLeave = () => {
+      hasLastPointerClient = false;
+      recentPointerSpeed = 0;
+      hoveredZone = null;
+      petStrokeAccum = 0;
+      catchProximityTimer = 0;
+      // Do NOT drop the cursor if the koala is holding it — only forceful movement frees it!
+      if (rigRef.current?.isHolding()) {
+        return;
+      }
       pointerX = 0;
       pointerY = 0;
       hasActiveCursor = false;
-      hasLastPointerClient = false;
-      hoveredZone = null;
-      petStrokeAccum = 0;
       if (isHovering) {
         isHovering = false;
         propsRef.current.onHoverChange(false);
@@ -488,6 +608,7 @@ export function TiaHeroCanvas({
 
     const onPointerUp = (e: PointerEvent) => {
       if (!modelLoaded) return;
+      if (rigRef.current?.isHolding()) return;
       const moveDist = Math.hypot(
         e.clientX - pointerDownPos.x,
         e.clientY - pointerDownPos.y,
@@ -634,6 +755,135 @@ export function TiaHeroCanvas({
           const ease = 1 - Math.pow(1 - revealProgress, 3);
           const entranceScale = 0.92 + ease * 0.08;
           characterPivot.scale.multiplyScalar(entranceScale);
+        }
+
+        // Project real 3D paw positions to screen pixels for cursor snatch & runaway grip!
+        characterPivot.updateMatrixWorld(true);
+        const rect = renderer.domElement.getBoundingClientRect();
+        const rig = rigRef.current;
+
+        const projectWorldToViewport = (
+          worldPos: THREE.Vector3,
+        ): { x: number; y: number } => {
+          _handProj.copy(worldPos).project(camera);
+          return {
+            x: rect.left + (_handProj.x * 0.5 + 0.5) * rect.width,
+            y: rect.top + (-_handProj.y * 0.5 + 0.5) * rect.height,
+          };
+        };
+
+        recentPointerSpeed = THREE.MathUtils.damp(recentPointerSpeed, 0, 8.0, dt);
+
+        if (rig.isHolding()) {
+          // Release cleanly if user switched to orbit/seated mode
+          if (mode === 'orbit' || moveMode === 'seated') {
+            rig.releaseCursorGrab(false);
+            holdElapsed = 0;
+            forceSamples.length = 0;
+            emitGrabReleased();
+          } else {
+            holdElapsed += dt;
+            // Fast decay ensures slow/casual movement can NEVER accumulate to break free
+            breakFreeMeter = Math.max(0, breakFreeMeter - dt * 2.4);
+            gentlePullTension = THREE.MathUtils.damp(gentlePullTension, 0, 7.5, dt);
+            tugPullX = THREE.MathUtils.damp(tugPullX, 0, 6.5, dt);
+            tugPullY = THREE.MathUtils.damp(tugPullY, 0, 6.5, dt);
+
+            if (breakFreeMeter >= 1.0) {
+              // Forceful yank succeeded — cursor pops free out of his hand!
+              rig.releaseCursorGrab(true);
+              catchCooldown = 2.8;
+              holdElapsed = 0;
+              breakFreeMeter = 0;
+              gentlePullTension = 0;
+              forceSamples.length = 0;
+              emitGrabReleased();
+            } else {
+              const activeSide = rig.getHoldingHand();
+              const handVec = activeSide === 'left' ? _handWorldL : _handWorldR;
+              if (rig.getHandWorldPosition(activeSide, handVec)) {
+                const screenPt = projectWorldToViewport(handVec);
+                const strain = THREE.MathUtils.clamp(
+                  breakFreeMeter * 0.85 + gentlePullTension * 0.22,
+                  0,
+                  1,
+                );
+                // Convert screen pull Y (+down) to 3D rig pull Y (+up)
+                rig.setGrabTug(strain, tugPullX, -tugPullY);
+
+                wasEmittingGrab = true;
+                grabOut.grabbed = true;
+                grabOut.screenX = screenPt.x;
+                grabOut.screenY = screenPt.y;
+                grabOut.strain = strain;
+                grabOut.pullX = tugPullX;
+                grabOut.pullY = tugPullY;
+                propsRef.current.onCursorGrabFrame?.(grabOut);
+              }
+            }
+          }
+        } else {
+          if (wasEmittingGrab) {
+            emitGrabReleased();
+          }
+          holdElapsed = 0;
+          catchCooldown = Math.max(0, catchCooldown - dt);
+
+          const isPettingHeadZone =
+            hoveredZone === 'leftEar' ||
+            hoveredZone === 'rightEar' ||
+            hoveredZone === 'crown' ||
+            hoveredZone === 'nose';
+          const canTryCatch =
+            moveMode === 'chase' &&
+            mode !== 'orbit' &&
+            hasActiveCursor &&
+            isMousePointer &&
+            hasLastPointerClient &&
+            catchCooldown <= 0 &&
+            !rig.isBusyForGrab() &&
+            !isPettingHeadZone;
+
+          if (canTryCatch) {
+            let bestDist = Infinity;
+            let bestHand: 'left' | 'right' = 'left';
+
+            if (rig.getHandWorldPosition('left', _handWorldL)) {
+              const pL = projectWorldToViewport(_handWorldL);
+              const dL = Math.hypot(lastPointerClientX - pL.x, lastPointerClientY - pL.y);
+              if (dL < bestDist) {
+                bestDist = dL;
+                bestHand = 'left';
+              }
+            }
+            if (rig.getHandWorldPosition('right', _handWorldR)) {
+              const pR = projectWorldToViewport(_handWorldR);
+              const dR = Math.hypot(lastPointerClientX - pR.x, lastPointerClientY - pR.y);
+              if (dR < bestDist) {
+                bestDist = dR;
+                bestHand = 'right';
+              }
+            }
+
+            // Once his paw reaches the cursor (and user isn't speeding away), he snatches it and bolts!
+            if (bestDist < 84 && recentPointerSpeed < 760) {
+              catchProximityTimer += dt;
+              if (catchProximityTimer >= 0.14) {
+                catchProximityTimer = 0;
+                holdElapsed = 0;
+                breakFreeMeter = 0;
+                gentlePullTension = 0;
+                tugPullX = 0;
+                tugPullY = 0;
+                forceSamples.length = 0;
+                rig.startCursorGrab(bestHand);
+              }
+            } else {
+              catchProximityTimer = Math.max(0, catchProximityTimer - dt * 3.0);
+            }
+          } else {
+            catchProximityTimer = Math.max(0, catchProximityTimer - dt * 3.0);
+          }
         }
       }
 
