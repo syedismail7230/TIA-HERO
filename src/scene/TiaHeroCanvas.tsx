@@ -7,6 +7,7 @@ import { TiaRigController } from './rigController';
 import { StudioStage } from './studioStage';
 import type {
   InteractionMode,
+  InteractionZone,
   LoadState,
   MovementMode,
 } from '../types/hero';
@@ -149,6 +150,10 @@ export function TiaHeroCanvas({
     hitProxy.layers.set(1);
     characterPivot.add(hitProxy);
 
+    // Precision bone-parented interactive zone colliders (ears, nose, crown, belly)
+    const zoneSphereGeo = new THREE.SphereGeometry(1, 12, 10);
+    const zoneProxies: THREE.Mesh[] = [];
+
     const raycaster = new THREE.Raycaster();
     raycaster.layers.set(1);
 
@@ -160,6 +165,12 @@ export function TiaHeroCanvas({
     let hasActiveCursor = false;
     let isHovering = false;
     let lastRaycastMs = 0;
+    let lastPointerClientX = 0;
+    let lastPointerClientY = 0;
+    let hasLastPointerClient = false;
+    let hoveredZone: InteractionZone | null = null;
+    let petStrokeAccum = 0;
+    let lastPetTriggerMs = 0;
     let pointerDownPos = { x: 0, y: 0 };
     let isUserOrbiting = false;
     let modelLoaded = false;
@@ -236,6 +247,58 @@ export function TiaHeroCanvas({
         );
 
         characterPivot.add(model);
+        characterPivot.updateMatrixWorld(true);
+
+        // Attach bone-parented tactile interaction spheres accurately mapped from bind-space coordinates
+        let primarySkinnedMesh: THREE.SkinnedMesh | null = null;
+        model.traverse((child) => {
+          if (!primarySkinnedMesh && (child as THREE.SkinnedMesh).isSkinnedMesh) {
+            primarySkinnedMesh = child as THREE.SkinnedMesh;
+          }
+        });
+        const headBone = model.getObjectByName('mixamorigHead') ?? model;
+        const spineBone =
+          model.getObjectByName('mixamorigSpine1') ??
+          model.getObjectByName('mixamorigSpine') ??
+          model;
+
+        const addZoneCollider = (
+          zone: InteractionZone,
+          bindCenter: [number, number, number],
+          bindRadius: number,
+          parentBone: THREE.Object3D,
+        ) => {
+          const refObj = primarySkinnedMesh ?? model;
+          const worldCenter = new THREE.Vector3(
+            bindCenter[0],
+            bindCenter[1],
+            bindCenter[2],
+          );
+          refObj.localToWorld(worldCenter);
+          parentBone.worldToLocal(worldCenter);
+
+          const refScale = new THREE.Vector3();
+          const boneScale = new THREE.Vector3();
+          refObj.getWorldScale(refScale);
+          parentBone.getWorldScale(boneScale);
+          const localRadius =
+            bindRadius * (refScale.x / Math.max(0.0001, boneScale.x));
+
+          const mesh = new THREE.Mesh(zoneSphereGeo, proxyMat);
+          mesh.name = `tia_zone_${zone}`;
+          mesh.userData.zone = zone;
+          mesh.position.copy(worldCenter);
+          mesh.scale.setScalar(localRadius);
+          mesh.layers.set(1);
+          parentBone.add(mesh);
+          zoneProxies.push(mesh);
+        };
+
+        addZoneCollider('leftEar', [0.365, 0.805, -0.012], 0.145, headBone);
+        addZoneCollider('rightEar', [-0.365, 0.805, -0.012], 0.145, headBone);
+        addZoneCollider('nose', [0.0, 0.625, 0.23], 0.095, headBone);
+        addZoneCollider('crown', [0.0, 0.905, 0.035], 0.155, headBone);
+        addZoneCollider('belly', [0.0, 0.305, 0.135], 0.185, spineBone);
 
         rigRef.current = new TiaRigController(characterPivot, model, 0);
 
@@ -274,7 +337,7 @@ export function TiaHeroCanvas({
     const projectCursorTo3D = (): boolean => {
       raycaster.setFromCamera(_rayMouse, camera);
 
-      // Stable horizontal normal facing camera from stage center (decoupled from charPos to prevent feedback vibration!)
+      // Stable vertical plane at stage center (z = 0) so moving cursor up/down over him never shifts targetZ behind him!
       _airPlaneNormal.set(camera.position.x, 0, camera.position.z);
       if (_airPlaneNormal.lengthSq() < 0.0001) {
         _airPlaneNormal.set(0, 0, 1);
@@ -282,30 +345,16 @@ export function TiaHeroCanvas({
         _airPlaneNormal.normalize();
       }
 
-      // Anchor vertical 3D chase plane cleanly at stage front so moving character never wobbles its own target
-      _airPlaneOrigin.set(
-        _airPlaneNormal.x * 0.34,
-        0,
-        _airPlaneNormal.z * 0.34,
-      );
+      _airPlaneOrigin.set(0, 0, 0);
       _airPlane.setFromNormalAndCoplanarPoint(_airPlaneNormal, _airPlaneOrigin);
 
       const hitAir = raycaster.ray.intersectPlane(_airPlane, _airHit);
       if (!hitAir) return false;
 
-      let wx = THREE.MathUtils.clamp(_airHit.x, -1.88, 1.88);
-      const wy = THREE.MathUtils.clamp(_airHit.y, 0.2, 2.45);
-      let wz = THREE.MathUtils.clamp(_airHit.z, -1.45, 1.45);
-
-      // When cursor dips low toward the bottom foreground, gently allow depth follow onto the foreground floor
-      if (_airHit.y < 0.35 && raycaster.ray.intersectPlane(_groundPlane, _floorHit)) {
-        const floorDist = Math.hypot(_floorHit.x, _floorHit.z);
-        if (floorDist < 2.05) {
-          const blend = THREE.MathUtils.clamp((0.35 - _airHit.y) / 0.45, 0, 0.65);
-          wx = THREE.MathUtils.lerp(wx, THREE.MathUtils.clamp(_floorHit.x, -1.88, 1.88), blend);
-          wz = THREE.MathUtils.lerp(wz, THREE.MathUtils.clamp(_floorHit.z, -1.45, 1.45), blend);
-        }
-      }
+      // Keep chase target comfortably inside the visible hero stage and at steady stage depth
+      const wx = THREE.MathUtils.clamp(_airHit.x, -1.55, 1.55);
+      const wy = THREE.MathUtils.clamp(_airHit.y, 0.18, 2.45);
+      const wz = THREE.MathUtils.clamp(_airHit.z, -0.22, 0.22);
 
       cursorWorldX = wx;
       cursorWorldY = wy;
@@ -323,7 +372,41 @@ export function TiaHeroCanvas({
       _rayMouse.set(pointerX, pointerY);
     };
 
+    const triggerZoneInteraction = (zone: InteractionZone, fromRub: boolean) => {
+      const rig = rigRef.current;
+      if (!rig) return;
+      switch (zone) {
+        case 'leftEar':
+          rig.triggerEarFlick('left', fromRub);
+          break;
+        case 'rightEar':
+          rig.triggerEarFlick('right', fromRub);
+          break;
+        case 'nose':
+          rig.triggerNoseBoop();
+          break;
+        case 'crown':
+          rig.triggerHeadPat(fromRub ? 0.78 : 1.0);
+          break;
+        case 'belly':
+          rig.triggerBellyTickle();
+          break;
+        default:
+          if (!fromRub) {
+            rig.triggerGreet(true);
+          }
+          break;
+      }
+    };
+
     const onPointerMove = (e: PointerEvent) => {
+      const stepDist = hasLastPointerClient
+        ? Math.hypot(e.clientX - lastPointerClientX, e.clientY - lastPointerClientY)
+        : 0;
+      lastPointerClientX = e.clientX;
+      lastPointerClientY = e.clientY;
+      hasLastPointerClient = true;
+
       updatePointerFromEvent(e.clientX, e.clientY);
 
       const now = performance.now();
@@ -333,11 +416,52 @@ export function TiaHeroCanvas({
       hasActiveCursor = projectCursorTo3D();
 
       raycaster.setFromCamera(_rayMouse, camera);
-      const hits = raycaster.intersectObject(hitProxy, false);
-      const nextHover = hits.length > 0;
+      const zoneHits = zoneProxies.length > 0 ? raycaster.intersectObjects(zoneProxies, false) : [];
+      const bodyHits = zoneHits.length > 0 ? zoneHits : raycaster.intersectObject(hitProxy, false);
+      const nextHover = bodyHits.length > 0;
       if (nextHover !== isHovering) {
         isHovering = nextHover;
         propsRef.current.onHoverChange(nextHover);
+      }
+
+      // Live tactile hover-petting & ear-brushing detection
+      const activeZone =
+        zoneHits.length > 0
+          ? ((zoneHits[0].object.userData.zone as InteractionZone | undefined) ?? null)
+          : null;
+
+      if (activeZone) {
+        if (activeZone !== hoveredZone) {
+          hoveredZone = activeZone;
+          petStrokeAccum = 0;
+        }
+        petStrokeAccum += Math.min(stepDist, 45);
+
+        const threshold =
+          activeZone === 'leftEar' || activeZone === 'rightEar'
+            ? 18
+            : activeZone === 'crown'
+              ? 24
+              : activeZone === 'nose'
+                ? 28
+                : 36;
+        const cooldownMs =
+          activeZone === 'leftEar' || activeZone === 'rightEar'
+            ? 260
+            : activeZone === 'crown'
+              ? 300
+              : activeZone === 'nose'
+                ? 650
+                : 520;
+
+        if (petStrokeAccum >= threshold && now - lastPetTriggerMs >= cooldownMs) {
+          petStrokeAccum = 0;
+          lastPetTriggerMs = now;
+          triggerZoneInteraction(activeZone, true);
+        }
+      } else {
+        hoveredZone = null;
+        petStrokeAccum = 0;
       }
     };
 
@@ -345,6 +469,9 @@ export function TiaHeroCanvas({
       pointerX = 0;
       pointerY = 0;
       hasActiveCursor = false;
+      hasLastPointerClient = false;
+      hoveredZone = null;
+      petStrokeAccum = 0;
       if (isHovering) {
         isHovering = false;
         propsRef.current.onHoverChange(false);
@@ -369,6 +496,12 @@ export function TiaHeroCanvas({
 
       updatePointerFromEvent(e.clientX, e.clientY);
       raycaster.setFromCamera(_rayMouse, camera);
+      const zoneHits = zoneProxies.length > 0 ? raycaster.intersectObjects(zoneProxies, false) : [];
+      if (zoneHits.length > 0) {
+        const zone = (zoneHits[0].object.userData.zone as InteractionZone | undefined) ?? 'body';
+        triggerZoneInteraction(zone, false);
+        return;
+      }
       const hits = raycaster.intersectObject(hitProxy, false);
       if (hits.length > 0) {
         rigRef.current?.triggerGreet(true);
@@ -495,7 +628,7 @@ export function TiaHeroCanvas({
         charPosRef.current.x = charX;
         charPosRef.current.z = charZ;
 
-        furHandle?.update(elapsed, rigState.expression);
+        furHandle?.update(elapsed, rigState.expression, rigState.ears);
 
         if (revealProgress < 1) {
           const ease = 1 - Math.pow(1 - revealProgress, 3);
@@ -586,6 +719,7 @@ export function TiaHeroCanvas({
       controls.dispose();
       stage.dispose();
       proxyGeo.dispose();
+      zoneSphereGeo.dispose();
       proxyMat.dispose();
       furHandle?.dispose();
       renderer.dispose();

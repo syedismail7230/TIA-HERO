@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import type { FaceExpressionState } from '../types/hero';
+import type { EarMotionState, FaceExpressionState } from '../types/hero';
 
 /**
  * Generates a seamless 512x512 ultra-soft plush fur DataTexture:
@@ -199,6 +199,65 @@ float tiaComputeFurLengthScale(vec3 bindPos) {
  * - Plump baby-smooth rounded koala nose with soft symmetrical nostrils
  * - Live animated smile (widens, lifts corners, opens joyfully with rosy tongue or closes gently)
  */
+/**
+ * Shared bind-space soft-tissue 3D ear deformation (applied identically to the base SkinnedMesh
+ * AND all 7 volumetric fur shells right before skinning so fur + ear move as ONE plush volume):
+ * - uEarLeft / uEarRight = vec3(flapUpDown, swivelForwardBack, pitchTilt) in radians
+ * - Smooth progressive cartilage bend from skull attachment (|x|=0.228) to fluffy outer rim (|x|=0.483)
+ */
+const EAR_DEFORM_VERTEX_GLSL = /* glsl */ `
+uniform vec3 uEarLeft;
+uniform vec3 uEarRight;
+
+void tiaGetEarAngles(vec3 bindPos, out vec3 pivot, out vec3 angles, out float flex) {
+  float ax = abs(bindPos.x);
+  float side = bindPos.x >= 0.0 ? 1.0 : -1.0;
+  float maskX = smoothstep(0.228, 0.355, ax);
+  float maskY = smoothstep(0.565, 0.655, bindPos.y);
+  float w = maskX * maskY;
+  float tipExtra = smoothstep(0.32, 0.48, ax);
+  flex = w * (0.72 + 0.52 * tipExtra);
+  pivot = vec3(side * 0.245, 0.795, -0.010);
+  vec3 ctrl = side > 0.0 ? uEarLeft : uEarRight;
+  // angles = (aX pitch, aY swivel, aZ flap)
+  angles = vec3(ctrl.z * flex, -side * ctrl.y * flex, side * ctrl.x * flex);
+}
+
+vec3 tiaRotateEarVec(vec3 v, vec3 a) {
+  // 1. Z-axis flap (perk up / droop down)
+  float cz = cos(a.z);
+  float sz = sin(a.z);
+  vec3 r = vec3(v.x * cz - v.y * sz, v.x * sz + v.y * cz, v.z);
+  // 2. Y-axis swivel (perk forward toward sound/cursor / sweep back softly)
+  float cy = cos(a.y);
+  float sy = sin(a.y);
+  r = vec3(r.x * cy + r.z * sy, r.y, -r.x * sy + r.z * cy);
+  // 3. X-axis soft-tissue tilt (head-nod & hop lag)
+  float cx = cos(a.x);
+  float sx = sin(a.x);
+  r = vec3(r.x, r.y * cx - r.z * sx, r.y * sx + r.z * cx);
+  return r;
+}
+
+vec3 tiaDeformEarPos(vec3 pos, vec3 bindPos) {
+  vec3 pivot;
+  vec3 angles;
+  float flex;
+  tiaGetEarAngles(bindPos, pivot, angles, flex);
+  if (flex <= 0.0001) return pos;
+  return pivot + tiaRotateEarVec(pos - pivot, angles);
+}
+
+vec3 tiaDeformEarNormal(vec3 nrm, vec3 bindPos) {
+  vec3 pivot;
+  vec3 angles;
+  float flex;
+  tiaGetEarAngles(bindPos, pivot, angles, flex);
+  if (flex <= 0.0001) return nrm;
+  return normalize(tiaRotateEarVec(nrm, angles));
+}
+`;
+
 const SMOOTH_FACE_SDF_GLSL = /* glsl */ `
 uniform float uBlink;
 uniform float uHappySquint;
@@ -207,6 +266,7 @@ uniform float uBrowRaise;
 uniform float uBrowTilt;
 uniform float uSmile;
 uniform float uMouthOpen;
+uniform float uBlush;
 
 vec3 tiaRefineSmoothFace(
   vec3 bindPos,
@@ -449,12 +509,20 @@ vec3 tiaRefineSmoothFace(
     outSmileSmooth = clamp(openMouth + upperLine, 0.0, 1.0);
   }
 
+  // === 4. SOFT WARM ROSY CHEEK BLUSH (glows softly when petted, booped, tickled, or super happy!) ===
+  if (uBlush > 0.005) {
+    vec2 blushRel = vec2((ax - 0.148) / 0.056, (y - 0.592) / 0.034);
+    float blushDist2 = dot(blushRel, blushRel);
+    float blushGlow = exp(-blushDist2 * 1.45) * frontMask * uBlush * 0.30;
+    col = mix(col, vec3(0.92, 0.34, 0.42), clamp(blushGlow, 0.0, 0.34));
+  }
+
   return clamp(col, 0.0, 1.0);
 }
 `;
 
 export interface FurSystemHandle {
-  update: (elapsed: number, expression?: FaceExpressionState) => void;
+  update: (elapsed: number, expression?: FaceExpressionState, ears?: EarMotionState) => void;
   dispose: () => void;
 }
 
@@ -474,7 +542,7 @@ export function attachPlushFurSystem(
   const disposables: Array<{ dispose: () => void }> = [];
   const timeUniforms: Array<{ value: number }> = [];
 
-  // Shared live expression uniforms updated every frame with zero GC allocations
+  // Shared live expression & ear-physics uniforms updated every frame with zero GC allocations
   const exprUniforms = {
     uBlink: { value: 0 },
     uHappySquint: { value: 0 },
@@ -483,6 +551,9 @@ export function attachPlushFurSystem(
     uBrowTilt: { value: 0 },
     uSmile: { value: 0.55 },
     uMouthOpen: { value: 0.45 },
+    uBlush: { value: 0 },
+    uEarLeft: { value: new THREE.Vector3(0, 0, 0) },
+    uEarRight: { value: new THREE.Vector3(0, 0, 0) },
   };
 
   const maxAnisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
@@ -544,14 +615,24 @@ export function attachPlushFurSystem(
       shader.uniforms.uBrowTilt = exprUniforms.uBrowTilt;
       shader.uniforms.uSmile = exprUniforms.uSmile;
       shader.uniforms.uMouthOpen = exprUniforms.uMouthOpen;
+      shader.uniforms.uBlush = exprUniforms.uBlush;
+      shader.uniforms.uEarLeft = exprUniforms.uEarLeft;
+      shader.uniforms.uEarRight = exprUniforms.uEarRight;
 
       shader.vertexShader =
-        `varying vec3 vBaseBindPos;\n` +
-        shader.vertexShader.replace(
-          '#include <begin_vertex>',
-          `#include <begin_vertex>
-          vBaseBindPos = position;`,
-        );
+        `varying vec3 vBaseBindPos;\n${EAR_DEFORM_VERTEX_GLSL}\n` +
+        shader.vertexShader
+          .replace(
+            '#include <beginnormal_vertex>',
+            `#include <beginnormal_vertex>
+            objectNormal = tiaDeformEarNormal(objectNormal, position);`,
+          )
+          .replace(
+            '#include <begin_vertex>',
+            `#include <begin_vertex>
+            vBaseBindPos = position;
+            transformed = tiaDeformEarPos(transformed, position);`,
+          );
 
       shader.fragmentShader =
         `varying vec3 vBaseBindPos;\n` +
@@ -616,7 +697,7 @@ export function attachPlushFurSystem(
             totalEmissiveRadiance += vec3(0.38, 0.40, 0.44) * _sdfCatchlight;`,
           );
     };
-    basePhysicalMat.customProgramCacheKey = () => 'tia-soft-base-expr-v9';
+    basePhysicalMat.customProgramCacheKey = () => 'tia-soft-base-expr-v10';
     basePhysicalMat.needsUpdate = true;
     baseMesh.material = basePhysicalMat;
     disposables.push(basePhysicalMat);
@@ -650,6 +731,8 @@ export function attachPlushFurSystem(
         shader.uniforms.uFurLength = { value: BASE_FUR_LENGTH };
         shader.uniforms.uFurTex = { value: strandTex };
         shader.uniforms.uTime = uTime;
+        shader.uniforms.uEarLeft = exprUniforms.uEarLeft;
+        shader.uniforms.uEarRight = exprUniforms.uEarRight;
 
         shader.vertexShader =
           `
@@ -660,18 +743,26 @@ export function attachPlushFurSystem(
           varying vec3 vBindNormal;
           varying float vFurLenScale;
           ${ANATOMICAL_FUR_MASK_GLSL}
+          ${EAR_DEFORM_VERTEX_GLSL}
           ` +
-          shader.vertexShader.replace(
-            '#include <begin_vertex>',
-            `#include <begin_vertex>
-            vBindPos = position;
-            vBindNormal = normalize(normal);
-            vFurLenScale = tiaComputeFurLengthScale(position);
-            float _shellLen = uShellHeight * uFurLength * vFurLenScale;
-            vec3 _combDroop = vec3(0.0, -0.24 * uShellHeight * uShellHeight * _shellLen, 0.0);
-            float _breeze = sin(uTime * 2.4 + position.x * 8.0 + position.y * 6.0) * 0.001 * uShellHeight * uShellHeight;
-            transformed += vBindNormal * _shellLen + _combDroop + vec3(_breeze, 0.0, _breeze * 0.5);`,
-          );
+          shader.vertexShader
+            .replace(
+              '#include <beginnormal_vertex>',
+              `#include <beginnormal_vertex>
+              objectNormal = tiaDeformEarNormal(objectNormal, position);`,
+            )
+            .replace(
+              '#include <begin_vertex>',
+              `#include <begin_vertex>
+              vBindPos = position;
+              vBindNormal = normalize(normal);
+              vFurLenScale = tiaComputeFurLengthScale(position);
+              float _shellLen = uShellHeight * uFurLength * vFurLenScale;
+              vec3 _combDroop = vec3(0.0, -0.24 * uShellHeight * uShellHeight * _shellLen, 0.0);
+              float _breeze = sin(uTime * 2.4 + position.x * 8.0 + position.y * 6.0) * 0.001 * uShellHeight * uShellHeight;
+              transformed += vBindNormal * _shellLen + _combDroop + vec3(_breeze, 0.0, _breeze * 0.5);
+              transformed = tiaDeformEarPos(transformed, position);`,
+            );
 
         shader.fragmentShader =
           `
@@ -737,7 +828,7 @@ export function attachPlushFurSystem(
       };
 
       // Single shared shader program cache key across all 7 shells
-      shellMat.customProgramCacheKey = () => 'tia-soft-fur-shell-lambert-v9';
+      shellMat.customProgramCacheKey = () => 'tia-soft-fur-shell-lambert-v10';
       shellMat.needsUpdate = true;
       disposables.push(shellMat);
 
@@ -758,7 +849,7 @@ export function attachPlushFurSystem(
   }
 
   return {
-    update(elapsed: number, expression?: FaceExpressionState) {
+    update(elapsed: number, expression?: FaceExpressionState, ears?: EarMotionState) {
       for (let i = 0; i < timeUniforms.length; i++) {
         timeUniforms[i].value = elapsed;
       }
@@ -770,6 +861,11 @@ export function attachPlushFurSystem(
         exprUniforms.uBrowTilt.value = expression.browTilt;
         exprUniforms.uSmile.value = expression.smile;
         exprUniforms.uMouthOpen.value = expression.mouthOpen;
+        exprUniforms.uBlush.value = expression.blush;
+      }
+      if (ears) {
+        exprUniforms.uEarLeft.value.set(ears.leftFlap, ears.leftTwist, ears.leftPitch);
+        exprUniforms.uEarRight.value.set(ears.rightFlap, ears.rightTwist, ears.rightPitch);
       }
     },
     dispose() {

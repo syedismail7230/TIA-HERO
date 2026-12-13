@@ -8,6 +8,8 @@ export interface LoadState {
   errorMessage?: string;
 }
 
+export type InteractionZone = 'leftEar' | 'rightEar' | 'nose' | 'crown' | 'belly' | 'body';
+
 export interface FaceExpressionState {
   blink: number;
   happySquint: number;
@@ -17,4 +19,15 @@ export interface FaceExpressionState {
   browTilt: number;
   smile: number;
   mouthOpen: number;
+  blush: number;
 }
+
+export interface EarMotionState {
+  leftFlap: number;
+  leftTwist: number;
+  leftPitch: number;
+  rightFlap: number;
+  rightTwist: number;
+  rightPitch: number;
+}
+
