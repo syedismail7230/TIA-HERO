@@ -1,0 +1,6 @@
+{
+  "name": "TIA — Interactive 3D Character Hero",
+  "description": "An interactive 3D hero showcase featuring the rigged TIA character with real-time skeletal cursor gaze tracking, kinetic hover reactions, and studio lighting.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

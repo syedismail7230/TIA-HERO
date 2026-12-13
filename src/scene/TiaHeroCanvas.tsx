@@ -1,0 +1,615 @@
+import { useEffect, useRef } from 'react';
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { attachPlushFurSystem, type FurSystemHandle } from './furSystem';
+import { TiaRigController } from './rigController';
+import { StudioStage } from './studioStage';
+import type {
+  InteractionMode,
+  LoadState,
+  MovementMode,
+} from '../types/hero';
+
+export interface TiaHeroCanvasProps {
+  interactionMode: InteractionMode;
+  movementMode: MovementMode;
+  greetSignal: number;
+  resetSignal: number;
+  onLoadStateChange: (state: LoadState) => void;
+  onHoverChange: (hovering: boolean) => void;
+  onFloorWalkClick: () => void;
+}
+
+// Pre-allocated math helpers outside render loop (zero GC)
+const _camTargetPos = new THREE.Vector3();
+const _camTargetLook = new THREE.Vector3();
+const _rayMouse = new THREE.Vector2();
+const _groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+const _airPlane = new THREE.Plane();
+const _airPlaneNormal = new THREE.Vector3();
+const _airPlaneOrigin = new THREE.Vector3();
+const _airHit = new THREE.Vector3();
+const _floorHit = new THREE.Vector3();
+
+function detectSoftwareGl(): boolean {
+  const gl = document.createElement('canvas').getContext('webgl2');
+  if (!gl) return true;
+  const ext = gl.getExtension('WEBGL_debug_renderer_info');
+  const param = ext ? ext.UNMASKED_RENDERER_WEBGL : gl.RENDERER;
+  const gpu = String(gl.getParameter(param));
+  gl.getExtension('WEBGL_lose_context')?.loseContext();
+  return /SwiftShader|llvmpipe|softpipe|Software|Basic Render/i.test(gpu);
+}
+
+export function TiaHeroCanvas({
+  interactionMode,
+  movementMode,
+  greetSignal,
+  resetSignal,
+  onLoadStateChange,
+  onHoverChange,
+  onFloorWalkClick,
+}: TiaHeroCanvasProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+
+  const propsRef = useRef({
+    interactionMode,
+    movementMode,
+    onLoadStateChange,
+    onHoverChange,
+    onFloorWalkClick,
+  });
+  propsRef.current = {
+    interactionMode,
+    movementMode,
+    onLoadStateChange,
+    onHoverChange,
+    onFloorWalkClick,
+  };
+
+  const rigRef = useRef<TiaRigController | null>(null);
+  const stageRef = useRef<StudioStage | null>(null);
+  const charPosRef = useRef({ x: 0, z: 0 });
+  const resetCameraFnRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (greetSignal > 0) {
+      rigRef.current?.triggerGreet(true);
+    }
+  }, [greetSignal]);
+
+  useEffect(() => {
+    if (resetSignal > 0) {
+      rigRef.current?.resetPose();
+      resetCameraFnRef.current?.();
+    }
+  }, [resetSignal]);
+
+  useEffect(() => {
+    const mountEl = containerRef.current;
+    if (!mountEl) return;
+
+    const isSoftwareGl = detectSoftwareGl();
+    const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+    let reducedMotion = reducedMotionQuery.matches;
+    const onMotionPrefChange = (e: MediaQueryListEvent) => {
+      reducedMotion = e.matches;
+    };
+    reducedMotionQuery.addEventListener('change', onMotionPrefChange);
+
+    // Transparent WebGL canvas so pure #FFFFFF page background stays 100% crisp white
+    const renderer = new THREE.WebGLRenderer({
+      antialias: !isSoftwareGl,
+      powerPreference: 'high-performance',
+      alpha: true,
+    });
+    renderer.setClearColor(0x000000, 0);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 0.9;
+    renderer.setPixelRatio(
+      isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2),
+    );
+    renderer.shadowMap.enabled = !isSoftwareGl;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.domElement.style.display = 'block';
+    renderer.domElement.style.width = '100%';
+    renderer.domElement.style.height = '100%';
+    mountEl.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    const width = mountEl.clientWidth || window.innerWidth;
+    const height = mountEl.clientHeight || window.innerHeight;
+    const camera = new THREE.PerspectiveCamera(30, width / height, 0.1, 40);
+    camera.position.set(0, 1.06, 4.35);
+
+    const stage = new StudioStage(scene, renderer, isSoftwareGl);
+    stageRef.current = stage;
+
+    const controls = new OrbitControls(camera, renderer.domElement);
+    controls.enableDamping = !isSoftwareGl;
+    controls.dampingFactor = 0.06;
+    controls.enablePan = false;
+    controls.minDistance = 2.0;
+    controls.maxDistance = 6.8;
+    controls.minPolarAngle = Math.PI * 0.14;
+    controls.maxPolarAngle = Math.PI * 0.49;
+    controls.target.set(0, 0.84, 0);
+    controls.enabled = propsRef.current.interactionMode === 'orbit';
+
+    const characterPivot = new THREE.Group();
+    scene.add(characterPivot);
+
+    // Simplified collision proxy attached to characterPivot for zero-lag raycasting
+    const proxyGeo = new THREE.CylinderGeometry(0.62, 0.68, 1.85, 16);
+    const proxyMat = new THREE.MeshBasicMaterial({ visible: false });
+    const hitProxy = new THREE.Mesh(proxyGeo, proxyMat);
+    hitProxy.position.set(0, 0.92, 0);
+    hitProxy.layers.set(1);
+    characterPivot.add(hitProxy);
+
+    const raycaster = new THREE.Raycaster();
+    raycaster.layers.set(1);
+
+    let pointerX = 0;
+    let pointerY = 0;
+    let cursorWorldX = 0;
+    let cursorWorldY = 1.1;
+    let cursorWorldZ = 0.35;
+    let hasActiveCursor = false;
+    let isHovering = false;
+    let lastRaycastMs = 0;
+    let pointerDownPos = { x: 0, y: 0 };
+    let isUserOrbiting = false;
+    let modelLoaded = false;
+    let revealProgress = 0;
+
+    controls.addEventListener('start', () => {
+      isUserOrbiting = true;
+    });
+    controls.addEventListener('end', () => {
+      isUserOrbiting = false;
+    });
+
+    const computeDesiredCamera = (
+      aspect: number,
+      charX: number,
+      charZ: number,
+      outPos: THREE.Vector3,
+      outLook: THREE.Vector3,
+    ) => {
+      const followX = charX * 0.44;
+      const followZ = charZ * 0.34;
+      const dist = aspect < 0.85 ? 5.25 : 4.28;
+      outPos.set(followX, 1.06, followZ + dist);
+      outLook.set(followX, 0.84, followZ);
+    };
+
+    const currentLookAt = new THREE.Vector3(0, 0.84, 0);
+    computeDesiredCamera(width / height, 0, 0, camera.position, currentLookAt);
+    camera.lookAt(currentLookAt);
+    controls.target.copy(currentLookAt);
+
+    let forceCameraSnap = false;
+    resetCameraFnRef.current = () => {
+      pointerX = 0;
+      pointerY = 0;
+      hasActiveCursor = false;
+      forceCameraSnap = true;
+      isUserOrbiting = false;
+    };
+
+    // Load the Meshy bipedal rigged GLB
+    const loader = new GLTFLoader();
+
+    let disposed = false;
+    let furHandle: FurSystemHandle | null = null;
+
+    propsRef.current.onLoadStateChange({ status: 'loading', progress: 4 });
+
+    loader.load(
+      '/models/tia-meshy.glb',
+      (gltf) => {
+        if (disposed) return;
+
+        const model = gltf.scene;
+
+        // Upgrade base skin + attach 12 synchronized skinned volumetric fur shells & deeper blue grading
+        furHandle = attachPlushFurSystem(model, renderer, isSoftwareGl);
+
+        // Normalize scale so character stands cleanly at ~1.76m grounded flush on y = 0
+        model.updateMatrixWorld(true);
+        const box = new THREE.Box3().setFromObject(model);
+        const size = box.getSize(new THREE.Vector3());
+        const center = box.getCenter(new THREE.Vector3());
+        const targetHeight = 1.76;
+        const scale = size.y > 0.001 ? targetHeight / size.y : 1;
+
+        model.scale.setScalar(scale);
+        model.position.set(
+          -center.x * scale,
+          -box.min.y * scale,
+          -center.z * scale,
+        );
+
+        characterPivot.add(model);
+
+        rigRef.current = new TiaRigController(characterPivot, model, 0);
+
+        if (!isSoftwareGl) {
+          renderer.compile(scene, camera);
+        }
+
+        modelLoaded = true;
+        revealProgress = 0;
+        propsRef.current.onLoadStateChange({ status: 'ready', progress: 100 });
+      },
+      (event) => {
+        if (disposed) return;
+        if (event.lengthComputable && event.total > 0) {
+          const pct = Math.min(98, Math.round((event.loaded / event.total) * 100));
+          propsRef.current.onLoadStateChange({ status: 'loading', progress: pct });
+        }
+      },
+      (err) => {
+        if (disposed) return;
+        console.error('Failed to load Meshy 3D model:', err);
+        propsRef.current.onLoadStateChange({
+          status: 'error',
+          progress: 0,
+          errorMessage: 'Unable to load 3D character file.',
+        });
+      },
+    );
+
+    /**
+     * Projects the 2D pointer into full 3D space (both low near the floor AND high up in the air)
+     * by intersecting a vertical camera-facing studio plane right in front of the koala.
+     * Never fails when the cursor rises above the horizon, so he chases and reaches into the air too.
+     */
+    const projectCursorTo3D = (): boolean => {
+      raycaster.setFromCamera(_rayMouse, camera);
+
+      // Horizontal normal pointing from stage center toward camera
+      _airPlaneNormal.set(
+        camera.position.x - charPosRef.current.x * 0.25,
+        0,
+        camera.position.z - charPosRef.current.z * 0.25,
+      );
+      if (_airPlaneNormal.lengthSq() < 0.0001) {
+        _airPlaneNormal.set(0, 0, 1);
+      } else {
+        _airPlaneNormal.normalize();
+      }
+
+      // Place vertical 3D chase plane slightly in front of the character so outstretched paws land on cursor
+      _airPlaneOrigin.set(
+        charPosRef.current.x * 0.25 + _airPlaneNormal.x * 0.34,
+        0,
+        charPosRef.current.z * 0.25 + _airPlaneNormal.z * 0.34,
+      );
+      _airPlane.setFromNormalAndCoplanarPoint(_airPlaneNormal, _airPlaneOrigin);
+
+      const hitAir = raycaster.ray.intersectPlane(_airPlane, _airHit);
+      if (!hitAir) return false;
+
+      let wx = THREE.MathUtils.clamp(_airHit.x, -2.05, 2.05);
+      const wy = THREE.MathUtils.clamp(_airHit.y, 0.2, 2.45);
+      let wz = THREE.MathUtils.clamp(_airHit.z, -1.6, 1.6);
+
+      // When cursor dips low toward the bottom foreground, gently allow depth follow onto the foreground floor
+      if (_airHit.y < 0.35 && raycaster.ray.intersectPlane(_groundPlane, _floorHit)) {
+        const floorDist = Math.hypot(_floorHit.x, _floorHit.z);
+        if (floorDist < 2.2) {
+          const blend = THREE.MathUtils.clamp((0.35 - _airHit.y) / 0.45, 0, 0.65);
+          wx = THREE.MathUtils.lerp(wx, THREE.MathUtils.clamp(_floorHit.x, -2.05, 2.05), blend);
+          wz = THREE.MathUtils.lerp(wz, THREE.MathUtils.clamp(_floorHit.z, -1.6, 1.6), blend);
+        }
+      }
+
+      cursorWorldX = wx;
+      cursorWorldY = wy;
+      cursorWorldZ = wz;
+      return true;
+    };
+
+    const updatePointerFromEvent = (clientX: number, clientY: number) => {
+      const rect = renderer.domElement.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const nx = ((clientX - rect.left) / rect.width) * 2 - 1;
+      const ny = -((clientY - rect.top) / rect.height) * 2 + 1;
+      pointerX = THREE.MathUtils.clamp(nx, -1, 1);
+      pointerY = THREE.MathUtils.clamp(ny, -1, 1);
+      _rayMouse.set(pointerX, pointerY);
+    };
+
+    const onPointerMove = (e: PointerEvent) => {
+      updatePointerFromEvent(e.clientX, e.clientY);
+
+      const now = performance.now();
+      if (now - lastRaycastMs < 24 || !modelLoaded) return;
+      lastRaycastMs = now;
+
+      hasActiveCursor = projectCursorTo3D();
+
+      raycaster.setFromCamera(_rayMouse, camera);
+      const hits = raycaster.intersectObject(hitProxy, false);
+      const nextHover = hits.length > 0;
+      if (nextHover !== isHovering) {
+        isHovering = nextHover;
+        propsRef.current.onHoverChange(nextHover);
+        renderer.domElement.style.cursor =
+          propsRef.current.interactionMode === 'orbit'
+            ? 'grab'
+            : nextHover
+              ? 'pointer'
+              : 'default';
+      }
+    };
+
+    const onPointerLeave = () => {
+      pointerX = 0;
+      pointerY = 0;
+      hasActiveCursor = false;
+      if (isHovering) {
+        isHovering = false;
+        propsRef.current.onHoverChange(false);
+      }
+    };
+
+    const onPointerDown = (e: PointerEvent) => {
+      pointerDownPos = { x: e.clientX, y: e.clientY };
+      updatePointerFromEvent(e.clientX, e.clientY);
+      if (modelLoaded) {
+        hasActiveCursor = projectCursorTo3D();
+      }
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (!modelLoaded) return;
+      const moveDist = Math.hypot(
+        e.clientX - pointerDownPos.x,
+        e.clientY - pointerDownPos.y,
+      );
+      if (moveDist > 8) return;
+
+      updatePointerFromEvent(e.clientX, e.clientY);
+      raycaster.setFromCamera(_rayMouse, camera);
+      const hits = raycaster.intersectObject(hitProxy, false);
+      if (hits.length > 0) {
+        rigRef.current?.triggerGreet(true);
+      } else if (projectCursorTo3D()) {
+        hasActiveCursor = true;
+        rigRef.current?.setWalkTarget(cursorWorldX, cursorWorldZ);
+        propsRef.current.onFloorWalkClick();
+      }
+    };
+
+    const onContextLost = (e: Event) => {
+      e.preventDefault();
+    };
+    const onContextRestored = () => {
+      renderer.render(scene, camera);
+    };
+
+    // Optional postMessage bridge so host websites can forward full-hero cursor tracking into the iframe
+    const onWindowMessage = (event: MessageEvent) => {
+      const data = event.data;
+      if (!data || typeof data !== 'object') return;
+      if (data.type === 'tia-pointer' && typeof data.x === 'number' && typeof data.y === 'number') {
+        pointerX = THREE.MathUtils.clamp(data.x, -1, 1);
+        pointerY = THREE.MathUtils.clamp(data.y, -1, 1);
+        _rayMouse.set(pointerX, pointerY);
+        if (modelLoaded) {
+          hasActiveCursor = data.active === false ? false : projectCursorTo3D();
+        }
+      } else if (data.type === 'tia-greet') {
+        rigRef.current?.triggerGreet(true);
+      }
+    };
+
+    window.addEventListener('pointermove', onPointerMove, { passive: true });
+    window.addEventListener('message', onWindowMessage);
+    document.addEventListener('pointerleave', onPointerLeave);
+    renderer.domElement.addEventListener('pointerdown', onPointerDown);
+    renderer.domElement.addEventListener('pointerup', onPointerUp);
+    renderer.domElement.addEventListener('webglcontextlost', onContextLost);
+    renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
+
+    const handleResize = () => {
+      if (!mountEl) return;
+      const w = mountEl.clientWidth || window.innerWidth;
+      const h = mountEl.clientHeight || window.innerHeight;
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+      renderer.setSize(w, h, false);
+    };
+    handleResize();
+    const resizeObserver = new ResizeObserver(handleResize);
+    resizeObserver.observe(mountEl);
+
+    let frameId = 0;
+    const clock = new THREE.Clock();
+    let prevMode: InteractionMode = propsRef.current.interactionMode;
+
+    function afterDraw(cb: () => void) {
+      const gl = renderer.getContext() as WebGL2RenderingContext;
+      const sync = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0);
+      gl.flush();
+      const poll = () => {
+        if (disposed) return;
+        const state = sync && gl.getSyncParameter(sync, gl.SYNC_STATUS);
+        if (state === gl.UNSIGNALED) {
+          frameId = window.setTimeout(poll, 5);
+        } else {
+          if (sync) gl.deleteSync(sync);
+          frameId = window.setTimeout(cb, 80);
+        }
+      };
+      frameId = window.setTimeout(poll, 5);
+    }
+
+    function tick() {
+      if (disposed) return;
+
+      const dt = Math.min(clock.getDelta(), 0.05);
+      const elapsed = clock.getElapsedTime();
+      const { interactionMode: mode, movementMode: moveMode } = propsRef.current;
+
+      if (mode !== prevMode) {
+        controls.enabled = mode === 'orbit';
+        if (mode !== 'orbit') {
+          isUserOrbiting = false;
+        } else {
+          forceCameraSnap = true;
+        }
+        prevMode = mode;
+      }
+
+      // Continuously keep 3D cursor projection fresh as camera follows character
+      if (modelLoaded && hasActiveCursor) {
+        projectCursorTo3D();
+      }
+
+      let excited = 0;
+      let hoverBlend = 0;
+      let charX = 0;
+      let charZ = 0;
+      let charLiftY = 0;
+
+      if (modelLoaded && rigRef.current) {
+        revealProgress = Math.min(1, revealProgress + dt * 2.4);
+        const rigState = rigRef.current.update(
+          dt,
+          elapsed,
+          pointerX,
+          pointerY,
+          cursorWorldX,
+          cursorWorldY,
+          cursorWorldZ,
+          hasActiveCursor,
+          isHovering,
+          mode,
+          moveMode,
+          reducedMotion,
+        );
+        excited = rigState.excited;
+        hoverBlend = rigState.hoverBlend;
+        charX = rigState.worldX;
+        charZ = rigState.worldZ;
+        charLiftY = rigState.liftY;
+        charPosRef.current.x = charX;
+        charPosRef.current.z = charZ;
+
+        furHandle?.update(elapsed);
+
+        if (revealProgress < 1) {
+          const ease = 1 - Math.pow(1 - revealProgress, 3);
+          const entranceScale = 0.92 + ease * 0.08;
+          characterPivot.scale.multiplyScalar(entranceScale);
+        }
+      }
+
+      computeDesiredCamera(
+        camera.aspect,
+        charX,
+        charZ,
+        _camTargetPos,
+        _camTargetLook,
+      );
+
+      if (mode === 'orbit') {
+        if (forceCameraSnap && !isUserOrbiting) {
+          const camBlend = 1 - Math.exp(-5.0 * dt);
+          camera.position.lerp(_camTargetPos, camBlend);
+          controls.target.lerp(_camTargetLook, camBlend);
+          if (
+            camera.position.distanceTo(_camTargetPos) < 0.02 &&
+            controls.target.distanceTo(_camTargetLook) < 0.02
+          ) {
+            forceCameraSnap = false;
+          }
+        } else if (!isUserOrbiting) {
+          controls.target.x = THREE.MathUtils.damp(controls.target.x, charX, 3.0, dt);
+          controls.target.z = THREE.MathUtils.damp(controls.target.z, charZ, 3.0, dt);
+        }
+        controls.update();
+      } else {
+        forceCameraSnap = false;
+        const parallaxFactor = reducedMotion ? 0.08 : 0.22;
+        const targetPosX = _camTargetPos.x + pointerX * parallaxFactor;
+        const targetPosY = _camTargetPos.y + pointerY * (parallaxFactor * 0.45);
+        const targetPosZ = _camTargetPos.z;
+
+        const camLambda = 3.8;
+        camera.position.x = THREE.MathUtils.damp(camera.position.x, targetPosX, camLambda, dt);
+        camera.position.y = THREE.MathUtils.damp(camera.position.y, targetPosY, camLambda, dt);
+        camera.position.z = THREE.MathUtils.damp(camera.position.z, targetPosZ, camLambda, dt);
+
+        currentLookAt.x = THREE.MathUtils.damp(currentLookAt.x, _camTargetLook.x, camLambda, dt);
+        currentLookAt.y = THREE.MathUtils.damp(currentLookAt.y, _camTargetLook.y, camLambda, dt);
+        currentLookAt.z = THREE.MathUtils.damp(currentLookAt.z, _camTargetLook.z, camLambda, dt);
+        camera.lookAt(currentLookAt);
+        controls.target.copy(currentLookAt);
+      }
+
+      stage.update(
+        dt,
+        renderer,
+        pointerX,
+        pointerY,
+        charX,
+        charZ,
+        charLiftY,
+        hoverBlend,
+        excited,
+      );
+
+      renderer.render(scene, camera);
+
+      if (isSoftwareGl) {
+        afterDraw(tick);
+      } else {
+        frameId = requestAnimationFrame(tick);
+      }
+    }
+
+    tick();
+
+    return () => {
+      disposed = true;
+      cancelAnimationFrame(frameId);
+      clearTimeout(frameId);
+      reducedMotionQuery.removeEventListener('change', onMotionPrefChange);
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('message', onWindowMessage);
+      document.removeEventListener('pointerleave', onPointerLeave);
+      renderer.domElement.removeEventListener('pointerdown', onPointerDown);
+      renderer.domElement.removeEventListener('pointerup', onPointerUp);
+      renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
+      renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
+      resizeObserver.disconnect();
+      controls.dispose();
+      stage.dispose();
+      proxyGeo.dispose();
+      proxyMat.dispose();
+      furHandle?.dispose();
+      renderer.dispose();
+      if (renderer.domElement.parentNode === mountEl) {
+        mountEl.removeChild(renderer.domElement);
+      }
+      rigRef.current = null;
+      stageRef.current = null;
+      resetCameraFnRef.current = null;
+    };
+  }, []);
+
+  return (
+    <div
+      ref={containerRef}
+      className="absolute inset-0 z-[1] h-full w-full overflow-hidden"
+      aria-label="Interactive 3D TIA character canvas"
+    />
+  );
+}
