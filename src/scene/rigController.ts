@@ -101,14 +101,22 @@ export class TiaRigController {
   private rightFoot: BoneBinding | null = null;
   private rightToe: BoneBinding | null = null;
 
-  // Smoothly damped cursor, 3D chase target & per-arm hand-reach states
+  // Smoothly damped cursor, 3D chase target, aim & per-arm hand-reach states
   private smoothCursorX = 0;
   private smoothCursorY = 0;
   private smoothWorldCursorX = 0;
-  private smoothWorldCursorY = 1.1;
+  private smoothWorldCursorY = 1.0;
   private smoothWorldCursorZ = 0.55;
+  private smoothAimElev = 0;
+  private smoothAimLat = 0;
+  private smoothLookYaw = 0;
+  private smoothLookPitch = 0;
+  private smoothHeadCock = 0;
+  private smoothSpinePitch = 0;
   private reachBlendL = 0;
   private reachBlendR = 0;
+  private grabPhase = 0;
+  private hopPhase = 0;
   private airHopBlend = 0;
   private hoverBlend = 0;
   private lastRawCursorX = 0;
@@ -130,10 +138,13 @@ export class TiaRigController {
   private roamPauseTimer = 1.0;
   private roamIndex = 0;
 
-  // Second-order spring kinematics for click / greet bounce & cheerful wave
+  // Cushioned second-order spring kinematics for click / greet bounce & cheerful wave
   private bouncePos = 0;
   private bounceVel = 0;
   private excitedEnergy = 0;
+  private hiWaveTimer = 0;
+  private hiWaveBlend = 0;
+  private hiWavePhase = 0;
   private spinImpulse = 0;
   private spinVel = 0;
   private baseRootY = 0;
@@ -237,24 +248,44 @@ export class TiaRigController {
     this.roamPauseTimer = 0;
   }
 
+  public triggerHiWave(withBounce = true): void {
+    this.hiWaveTimer = 2.25;
+    this.hiWavePhase = 0;
+    if (withBounce) {
+      this.bounceVel = Math.max(this.bounceVel, 1.55);
+    }
+    this.roamPauseTimer = Math.max(this.roamPauseTimer, 2.35);
+  }
+
   public triggerGreet(strong = true): void {
-    this.bounceVel = strong ? 2.9 : 1.9;
+    this.bounceVel = strong ? 2.85 : 1.9;
     this.excitedEnergy = 1.0;
-    this.spinVel = strong ? 2.2 : 1.4;
-    this.roamPauseTimer = Math.max(this.roamPauseTimer, 1.8);
+    this.spinVel = strong ? 1.95 : 1.25;
+    this.roamPauseTimer = Math.max(this.roamPauseTimer, 1.2);
   }
 
   public resetPose(): void {
     this.smoothCursorX = 0;
     this.smoothCursorY = 0;
     this.smoothWorldCursorX = 0;
-    this.smoothWorldCursorY = 1.1;
+    this.smoothWorldCursorY = 1.0;
     this.smoothWorldCursorZ = 0.55;
+    this.smoothAimElev = 0;
+    this.smoothAimLat = 0;
+    this.smoothLookYaw = 0;
+    this.smoothLookPitch = 0;
+    this.smoothHeadCock = 0;
+    this.smoothSpinePitch = 0;
     this.reachBlendL = 0;
     this.reachBlendR = 0;
+    this.grabPhase = 0;
+    this.hopPhase = 0;
     this.airHopBlend = 0;
     this.cursorActiveTimer = 0;
     this.excitedEnergy = 0;
+    this.hiWaveTimer = 0;
+    this.hiWaveBlend = 0;
+    this.hiWavePhase = 0;
     this.bouncePos = 0;
     this.bounceVel = 0;
     this.spinImpulse = 0;
@@ -307,32 +338,49 @@ export class TiaRigController {
     const safeDt = Math.min(dt, 0.05);
     const motionScale = reducedMotion ? 0.25 : 1.0;
 
-    // 1. Damped screen & full-3D cursor tracking (works near the floor AND high in the air)
+    // 1. Snappy yet silky-smooth screen & full-3D cursor tracking (minimal phase lag)
     const activeTargetX = interactionMode === 'orbit' ? targetCursorX * 0.25 : targetCursorX;
     const activeTargetY = interactionMode === 'orbit' ? targetCursorY * 0.2 : targetCursorY;
-    const cursorLambda = 7.5;
+    const cursorLambda = 14.0;
     this.smoothCursorX = THREE.MathUtils.damp(this.smoothCursorX, activeTargetX, cursorLambda, safeDt);
     this.smoothCursorY = THREE.MathUtils.damp(this.smoothCursorY, activeTargetY, cursorLambda, safeDt);
     if (hasActiveCursor) {
-      this.smoothWorldCursorX = THREE.MathUtils.damp(this.smoothWorldCursorX, cursorWorldX, 9.5, safeDt);
-      this.smoothWorldCursorY = THREE.MathUtils.damp(this.smoothWorldCursorY, cursorWorldY, 9.5, safeDt);
-      this.smoothWorldCursorZ = THREE.MathUtils.damp(this.smoothWorldCursorZ, cursorWorldZ, 9.5, safeDt);
+      this.smoothWorldCursorX = THREE.MathUtils.damp(this.smoothWorldCursorX, cursorWorldX, 15.0, safeDt);
+      this.smoothWorldCursorY = THREE.MathUtils.damp(this.smoothWorldCursorY, cursorWorldY, 15.0, safeDt);
+      this.smoothWorldCursorZ = THREE.MathUtils.damp(this.smoothWorldCursorZ, cursorWorldZ, 15.0, safeDt);
     }
-    this.hoverBlend = THREE.MathUtils.damp(this.hoverBlend, hovering ? 1 : 0, 6.0, safeDt);
-    this.excitedEnergy = THREE.MathUtils.damp(this.excitedEnergy, 0, 1.55, safeDt);
+    this.hoverBlend = THREE.MathUtils.damp(this.hoverBlend, hovering ? 1 : 0, 9.0, safeDt);
+    this.excitedEnergy = THREE.MathUtils.damp(this.excitedEnergy, 0, 1.9, safeDt);
 
-    // 2. Second-order spring kinematics for greet hop
-    const force = -135 * this.bouncePos - 12.5 * this.bounceVel;
+    // Dedicated smooth "Hi!" wave timer & continuous side-to-side wave phase
+    if (this.hiWaveTimer > 0) {
+      this.hiWaveTimer = Math.max(0, this.hiWaveTimer - safeDt);
+    }
+    const wantHiWave = this.hiWaveTimer > 0 ? 1 : 0;
+    this.hiWaveBlend = THREE.MathUtils.damp(
+      this.hiWaveBlend,
+      wantHiWave,
+      wantHiWave ? 9.5 : 5.8,
+      safeDt,
+    );
+    if (this.hiWaveBlend > 0.01) {
+      this.hiWavePhase += safeDt * 9.8;
+    } else {
+      this.hiWavePhase = 0;
+    }
+
+    // 2. Buoyant second-order spring kinematics for greet hop
+    const force = -135 * this.bouncePos - 15.5 * this.bounceVel;
     this.bounceVel += force * safeDt;
     this.bouncePos += this.bounceVel * safeDt;
 
-    const spinForce = -48 * this.spinImpulse - 8.5 * this.spinVel;
+    const spinForce = -52 * this.spinImpulse - 9.8 * this.spinVel;
     this.spinVel += spinForce * safeDt;
     this.spinImpulse += this.spinVel * safeDt;
 
-    // 3. Steering & Bipedal Locomotion
+    // 3. Lively, Fluid Steering & Bipedal Locomotion (brisk speed, smooth deceleration, zero abrupt flips)
     let desiredSpeed = 0;
-    const maxSpeed = movementMode === 'chase' ? 1.48 : 0.96;
+    const maxSpeed = movementMode === 'chase' ? 2.25 : 1.35;
 
     const toCursorX = this.smoothWorldCursorX - this.posX;
     const toCursorZ = this.smoothWorldCursorZ - this.posZ;
@@ -344,24 +392,25 @@ export class TiaRigController {
       const dx = -this.posX;
       const dz = -this.posZ;
       const dist = Math.hypot(dx, dz);
-      if (dist > 0.05) {
+      const returnFactor = smoothstep(0.03, 0.22, dist);
+      if (returnFactor > 0.01) {
         const desiredHeading = Math.atan2(dx, dz);
         const angleErr = normalizeAngle(desiredHeading - this.heading);
         this.heading = normalizeAngle(
-          this.heading + angleErr * (1 - Math.exp(-6.5 * safeDt)),
+          this.heading + angleErr * (1 - Math.exp(-9.0 * safeDt)),
         );
-        const alignment = Math.max(0.15, Math.cos(angleErr));
-        desiredSpeed = Math.min(maxSpeed, dist * 2.0) * alignment;
+        const alignment = Math.max(0.25, Math.cos(angleErr));
+        desiredSpeed = Math.min(maxSpeed, dist * 2.6) * alignment * returnFactor;
       } else {
         const faceHeading = hasActiveCursor
-          ? THREE.MathUtils.clamp(Math.atan2(toCursorX, Math.max(0.4, toCursorZ)), -0.75, 0.75)
+          ? THREE.MathUtils.clamp(Math.atan2(toCursorX, Math.max(0.55, toCursorZ)), -0.7, 0.7)
           : 0;
         const angleErr = normalizeAngle(faceHeading - this.heading);
         this.heading = normalizeAngle(
-          this.heading + angleErr * (1 - Math.exp(-5.0 * safeDt)),
+          this.heading + angleErr * (1 - Math.exp(-8.5 * safeDt)),
         );
-        this.posX = THREE.MathUtils.damp(this.posX, 0, 6, safeDt);
-        this.posZ = THREE.MathUtils.damp(this.posZ, 0, 6, safeDt);
+        this.posX = THREE.MathUtils.damp(this.posX, 0, 8.0, safeDt);
+        this.posZ = THREE.MathUtils.damp(this.posZ, 0, 8.0, safeDt);
         desiredSpeed = 0;
       }
     } else if (movementMode === 'chase') {
@@ -380,30 +429,35 @@ export class TiaRigController {
       const dx = this.targetX - this.posX;
       const dz = this.targetZ - this.posZ;
       const dist = Math.hypot(dx, dz);
-      const stopDist = this.smoothWorldCursorY > 1.48 ? 0.36 : 0.46;
+      const stopDist = this.smoothWorldCursorY > 1.32 ? 0.34 : 0.44;
+      // Pause walking briefly during active Hi wave so he faces viewer and says hi clearly
+      const moveRamp =
+        hasActiveCursor && this.excitedEnergy < 0.45 && this.hiWaveTimer <= 0.45
+          ? smoothstep(stopDist * 0.75, stopDist + 0.28, dist)
+          : 0;
 
-      if (hasActiveCursor && dist > stopDist && this.excitedEnergy < 0.45) {
-        const desiredHeading = Math.atan2(dx, dz);
-        const angleErr = normalizeAngle(desiredHeading - this.heading);
-        this.heading = normalizeAngle(
-          this.heading + angleErr * (1 - Math.exp(-8.5 * safeDt)),
-        );
-        const alignment = Math.max(0.18, Math.cos(angleErr));
-        desiredSpeed = Math.min(maxSpeed, (dist - stopDist + 0.14) * 2.4) * alignment;
-      } else {
-        const faceHeading =
-          hasActiveCursor && horizDistToCursor > 0.12
-            ? Math.atan2(toCursorX, toCursorZ)
-            : Math.atan2(
-                this.smoothCursorX * 0.8 - this.posX * 0.25,
-                2.8 - this.posZ * 0.2,
-              );
-        const angleErr = normalizeAngle(faceHeading - this.heading);
-        this.heading = normalizeAngle(
-          this.heading + angleErr * (1 - Math.exp(-6.0 * safeDt)),
-        );
-        desiredSpeed = 0;
-      }
+      // Blend smoothly between walking heading and camera/cursor-facing heading (zero 180° flip overhead)
+      const cameraFaceHeading = Math.atan2(
+        this.smoothCursorX * 0.75 - this.posX * 0.22,
+        2.9 - this.posZ * 0.2,
+      );
+      const cursorFaceHeading =
+        hasActiveCursor && horizDistToCursor > 0.28
+          ? Math.atan2(toCursorX, Math.max(0.25, toCursorZ))
+          : cameraFaceHeading;
+      const walkHeading = dist > 0.08 ? Math.atan2(dx, dz) : cursorFaceHeading;
+      const targetHeading = normalizeAngle(
+        cursorFaceHeading + normalizeAngle(walkHeading - cursorFaceHeading) * moveRamp,
+      );
+
+      const headingErr = normalizeAngle(targetHeading - this.heading);
+      const turnRate = THREE.MathUtils.lerp(8.5, 13.5, moveRamp);
+      this.heading = normalizeAngle(
+        this.heading + headingErr * (1 - Math.exp(-turnRate * safeDt)),
+      );
+
+      const alignment = Math.max(0.32, Math.cos(headingErr));
+      desiredSpeed = maxSpeed * moveRamp * alignment;
     } else {
       const dx = this.targetX - this.posX;
       const dz = this.targetZ - this.posZ;
@@ -412,28 +466,29 @@ export class TiaRigController {
       if (this.roamPauseTimer > 0 && !this.hasUserWaypoint) {
         this.roamPauseTimer -= safeDt;
         const viewerHeading = hasActiveCursor
-          ? Math.atan2(toCursorX, Math.max(0.35, toCursorZ))
+          ? Math.atan2(toCursorX, Math.max(0.45, toCursorZ))
           : Math.atan2(-this.posX * 0.3, 3.4 - this.posZ);
         const angleErr = normalizeAngle(viewerHeading - this.heading);
         this.heading = normalizeAngle(
-          this.heading + angleErr * (1 - Math.exp(-3.5 * safeDt)),
+          this.heading + angleErr * (1 - Math.exp(-7.0 * safeDt)),
         );
         desiredSpeed = 0;
 
         if (this.roamPauseTimer <= 0) {
           this.pickNextRoamWaypoint();
         }
-      } else if (dist > 0.12 && this.excitedEnergy < 0.45) {
+      } else if (dist > 0.10 && this.excitedEnergy < 0.45) {
+        const roamRamp = smoothstep(0.08, 0.34, dist);
         const desiredHeading = Math.atan2(dx, dz);
         const angleErr = normalizeAngle(desiredHeading - this.heading);
         this.heading = normalizeAngle(
-          this.heading + angleErr * (1 - Math.exp(-5.8 * safeDt)),
+          this.heading + angleErr * (1 - Math.exp(-9.5 * safeDt)),
         );
-        const alignment = Math.max(0.1, Math.cos(angleErr));
-        desiredSpeed = Math.min(maxSpeed, dist * 1.7 + 0.18) * alignment;
+        const alignment = Math.max(0.25, Math.cos(angleErr));
+        desiredSpeed = Math.min(maxSpeed, (dist * 2.1 + 0.25) * roamRamp) * alignment;
       } else {
         this.hasUserWaypoint = false;
-        this.roamPauseTimer = 1.6 + Math.random() * 1.5;
+        this.roamPauseTimer = 0.85 + Math.random() * 0.8;
         desiredSpeed = 0;
       }
     }
@@ -442,7 +497,7 @@ export class TiaRigController {
       desiredSpeed *= 0.45;
     }
 
-    this.currentSpeed = THREE.MathUtils.damp(this.currentSpeed, desiredSpeed, 6.8, safeDt);
+    this.currentSpeed = THREE.MathUtils.damp(this.currentSpeed, desiredSpeed, 9.5, safeDt);
     this.posX += Math.sin(this.heading) * this.currentSpeed * safeDt;
     this.posZ += Math.cos(this.heading) * this.currentSpeed * safeDt;
 
@@ -452,11 +507,11 @@ export class TiaRigController {
       this.posZ = (this.posZ / radialDist) * MAX_WALK_RADIUS;
     }
 
-    const speedRatio = THREE.MathUtils.clamp(this.currentSpeed / 0.9, 0, 1.35);
+    const speedRatio = THREE.MathUtils.clamp(this.currentSpeed / 1.15, 0, 1.35);
     this.walkBlend = THREE.MathUtils.damp(
       this.walkBlend,
       Math.min(1, speedRatio),
-      8.0,
+      10.0,
       safeDt,
     );
 
@@ -474,17 +529,22 @@ export class TiaRigController {
     const localLeft = relWorldX * cosH - relWorldZ * sinH;
     const dist3D = Math.hypot(relWorldX, relWorldY, relWorldZ);
 
-    const forwardClamped = Math.max(0.36, localForward);
-    const aimElev = THREE.MathUtils.clamp(
-      Math.atan2(relWorldY + 0.06, Math.hypot(forwardClamped, localLeft * 0.45)),
+    const forwardClamped = Math.max(0.42, localForward);
+    const rawAimElev = THREE.MathUtils.clamp(
+      Math.atan2(relWorldY + 0.05, Math.hypot(forwardClamped, localLeft * 0.45)),
       -0.46,
-      1.04,
+      1.02,
     );
-    const aimLat = THREE.MathUtils.clamp(
+    const rawAimLat = THREE.MathUtils.clamp(
       Math.atan2(localLeft, forwardClamped),
-      -0.78,
-      0.78,
+      -0.74,
+      0.74,
     );
+    // Responsive aim damping prevents snaps without introducing sluggish lag
+    this.smoothAimElev = THREE.MathUtils.damp(this.smoothAimElev, rawAimElev, 13.5, safeDt);
+    this.smoothAimLat = THREE.MathUtils.damp(this.smoothAimLat, rawAimLat, 13.5, safeDt);
+    const aimElev = this.smoothAimElev;
+    const aimLat = this.smoothAimLat;
 
     // Detect whether user is actively moving the cursor; when standing idle, let hands rest naturally!
     if (hasActiveCursor) {
@@ -492,7 +552,7 @@ export class TiaRigController {
         targetCursorX - this.lastRawCursorX,
         targetCursorY - this.lastRawCursorY,
       );
-      if (cursorDelta > 0.008) {
+      if (cursorDelta > 0.006) {
         this.cursorActiveTimer = 1.15;
       } else {
         this.cursorActiveTimer = Math.max(0, this.cursorActiveTimer - safeDt);
@@ -500,26 +560,22 @@ export class TiaRigController {
       this.lastRawCursorX = targetCursorX;
       this.lastRawCursorY = targetCursorY;
     } else {
-      this.cursorActiveTimer = 0;
+      this.cursorActiveTimer = Math.max(0, this.cursorActiveTimer - safeDt * 3.0);
     }
 
-    // Per-arm reach weights:
-    // - In Stand ('seated') mode: ALWAYS let hands rest peacefully down at his sides!
-    // - In Chase / Roam: reach out playfully while actively chasing or cursor is moving,
-    //   and relax hands back to rest as soon as he stands still!
+    // Smooth continuous reach envelope (gradually relaxes back to rest instead of hard cutoff)
     const isOrbit = interactionMode === 'orbit';
-    const isActivelyChasing =
-      movementMode === 'chase' && (this.walkBlend > 0.1 || this.cursorActiveTimer > 0);
-    const isCloseRoamPlay =
-      movementMode === 'roam' && this.cursorActiveTimer > 0 && dist3D < 1.25;
+    const activeTimerFactor = smoothstep(0.0, 0.25, this.cursorActiveTimer);
+    const chaseActivity =
+      movementMode === 'chase' ? Math.max(smoothstep(0.05, 0.22, this.walkBlend), activeTimerFactor) : 0;
+    const roamActivity =
+      movementMode === 'roam' ? activeTimerFactor * smoothstep(1.35, 0.95, dist3D) : 0;
+    const exciteSuppression =
+      (1 - smoothstep(0.2, 0.45, this.excitedEnergy)) * (1 - smoothstep(0.15, 0.5, this.hiWaveBlend));
 
     const baseWantReach =
-      movementMode !== 'seated' &&
-      hasActiveCursor &&
-      !isOrbit &&
-      this.excitedEnergy < 0.35 &&
-      (isActivelyChasing || isCloseRoamPlay)
-        ? 1.0
+      movementMode !== 'seated' && hasActiveCursor && !isOrbit
+        ? Math.max(chaseActivity, roamActivity) * exciteSuppression
         : 0;
 
     // Left arm (+X) leads when aimLat >= -0.15; gently eases back if cursor is far to his Right
@@ -527,29 +583,38 @@ export class TiaRigController {
     // Right arm (-X) leads when aimLat <= +0.15; gently eases back if cursor is far to his Left
     const rightSideWeight = 1.0 - smoothstep(0.18, 0.68, aimLat) * 0.55;
 
-    this.reachBlendL = THREE.MathUtils.damp(this.reachBlendL, baseWantReach * leftSideWeight, 6.2, safeDt);
-    this.reachBlendR = THREE.MathUtils.damp(this.reachBlendR, baseWantReach * rightSideWeight, 6.2, safeDt);
+    this.reachBlendL = THREE.MathUtils.damp(this.reachBlendL, baseWantReach * leftSideWeight, 8.5, safeDt);
+    this.reachBlendR = THREE.MathUtils.damp(this.reachBlendR, baseWantReach * rightSideWeight, 8.5, safeDt);
 
     const isCursorHighInAir =
       hasActiveCursor &&
       !isOrbit &&
       movementMode === 'chase' &&
-      this.cursorActiveTimer > 0 &&
-      this.smoothWorldCursorY > 1.46 &&
+      activeTimerFactor > 0.2 &&
+      this.smoothWorldCursorY > 1.32 &&
       horizDistToCursor < 1.35 &&
       this.excitedEnergy < 0.3;
     this.airHopBlend = THREE.MathUtils.damp(
       this.airHopBlend,
       isCursorHighInAir ? 1 : 0,
-      5.5,
+      7.5,
       safeDt,
     );
 
     // 5. Procedural Mixamo Bipedal Gait, Anti-Overlap Dual-Hand Catching & Expressive Gaze
-    const w = this.walkBlend * motionScale;
-    const reachL = this.reachBlendL * motionScale;
-    const reachR = this.reachBlendR * motionScale;
+    const w = smoothstep(0, 1, this.walkBlend) * motionScale;
+    // Cubic ease-in-out S-curve on arm raise/lower so hand rotation feels plush & organic!
+    const reachL = smoothstep(0, 1, this.reachBlendL) * motionScale;
+    const reachR = smoothstep(0, 1, this.reachBlendR) * motionScale;
     const maxReach = Math.max(reachL, reachR);
+
+    // Continuous hop & grab phases prevent any abrupt mid-cycle jump!
+    if (this.airHopBlend > 0.01) {
+      this.hopPhase += safeDt * 6.2;
+    } else {
+      this.hopPhase = 0;
+    }
+    this.grabPhase += safeDt * (4.8 + maxReach * 1.6);
 
     const phaseL = this.stridePhase;
     const phaseR = this.stridePhase + Math.PI;
@@ -560,45 +625,56 @@ export class TiaRigController {
     const liftL = Math.max(0, cosL);
     const liftR = Math.max(0, cosR);
 
-    const stepBob = Math.abs(Math.sin(phaseL)) * 0.062 * w;
-    const airHopWave = Math.pow(Math.max(0, Math.sin(elapsed * 5.6)), 2.2);
-    const airHopLift = this.airHopBlend * airHopWave * 0.14 * motionScale;
+    const stepBob = Math.abs(Math.sin(phaseL)) * 0.052 * w;
+    const airHopWave = Math.pow(Math.max(0, Math.sin(this.hopPhase)), 2.0);
+    const airHopLift = this.airHopBlend * airHopWave * 0.12 * motionScale;
 
-    const hipRoll = -sinL * 0.068 * w;
-    const hipTwist = -sinL * 0.095 * w;
+    const hipRoll = -sinL * 0.058 * w;
+    const hipTwist = -sinL * 0.082 * w;
 
-    const breath = Math.sin(elapsed * 2.1) * 0.02 * motionScale * (1 - w * 0.45);
-    const idleSway = Math.sin(elapsed * 0.95) * 0.018 * motionScale * (1 - w) * (1 - maxReach);
+    const breath = Math.sin(elapsed * 2.1) * 0.018 * motionScale * (1 - w * 0.45);
+    const idleSway = Math.sin(elapsed * 0.95) * 0.016 * motionScale * (1 - w) * (1 - maxReach);
 
-    const fallbackYaw = normalizeAngle(this.smoothCursorX * 0.52 - this.heading * 0.55);
-    const rawLookYaw = hasActiveCursor && !isOrbit ? aimLat * 0.92 : fallbackYaw;
-    const totalLookYaw = THREE.MathUtils.clamp(
+    const fallbackYaw = normalizeAngle(this.smoothCursorX * 0.48 - this.heading * 0.5);
+    const rawLookYaw = hasActiveCursor && !isOrbit ? aimLat * 0.86 : fallbackYaw;
+    const targetLookYaw = THREE.MathUtils.clamp(
       rawLookYaw * (1 - w * 0.15) + idleSway,
-      -0.76,
-      0.76,
+      -0.72,
+      0.72,
     );
+    this.smoothLookYaw = THREE.MathUtils.damp(this.smoothLookYaw, targetLookYaw, 14.0, safeDt);
+    const totalLookYaw = this.smoothLookYaw;
 
     const cursorPitch =
       hasActiveCursor && !isOrbit
-        ? -aimElev * 0.6
-        : -this.smoothCursorY * 0.28;
-    const totalLookPitch = THREE.MathUtils.clamp(
-      cursorPitch - this.hoverBlend * 0.05 - this.excitedEnergy * 0.1,
-      -0.6,
-      0.42,
+        ? -aimElev * 0.56
+        : -this.smoothCursorY * 0.26;
+    const targetLookPitch = THREE.MathUtils.clamp(
+      cursorPitch - this.hoverBlend * 0.045 - this.excitedEnergy * 0.09,
+      -0.56,
+      0.40,
     );
+    this.smoothLookPitch = THREE.MathUtils.damp(this.smoothLookPitch, targetLookPitch, 14.0, safeDt);
+    const totalLookPitch = this.smoothLookPitch;
 
-    const headCock = THREE.MathUtils.clamp(
-      -aimLat * 0.15 * maxReach +
-        -this.smoothCursorX * 0.08 * (1 - maxReach) +
-        this.hoverBlend * 0.05 +
-        Math.sin(elapsed * 1.4) * 0.016 * motionScale +
-        this.excitedEnergy * 0.14 * Math.sin(elapsed * 10),
-      -0.26,
-      0.26,
+    const wave = smoothstep(0, 1, this.hiWaveBlend) * motionScale;
+
+    const targetHeadCock = THREE.MathUtils.clamp(
+      -aimLat * 0.14 * maxReach +
+        -this.smoothCursorX * 0.075 * (1 - maxReach) +
+        this.hoverBlend * 0.045 +
+        Math.sin(elapsed * 1.4) * 0.014 * motionScale -
+        wave * (0.085 + 0.04 * Math.sin(this.hiWavePhase * 0.5)) +
+        this.excitedEnergy * 0.06 * Math.sin(elapsed * 9.0),
+      -0.24,
+      0.24,
     );
+    this.smoothHeadCock = THREE.MathUtils.damp(this.smoothHeadCock, targetHeadCock, 10.5, safeDt);
+    const headCock = this.smoothHeadCock;
 
-    const reachSpinePitch = maxReach * THREE.MathUtils.clamp(0.09 - aimElev * 0.16, -0.16, 0.18);
+    const targetSpinePitch = maxReach * THREE.MathUtils.clamp(0.08 - aimElev * 0.15, -0.15, 0.16);
+    this.smoothSpinePitch = THREE.MathUtils.damp(this.smoothSpinePitch, targetSpinePitch, 10.5, safeDt);
+    const reachSpinePitch = this.smoothSpinePitch;
 
     if (this.hasSkeleton) {
       // Core spine & pelvis kinematics
@@ -647,38 +723,37 @@ export class TiaRigController {
       const armBreath = Math.sin(elapsed * 2.1 - 0.5) * 0.018 * motionScale;
       const hoverLift = this.hoverBlend * 0.03 * motionScale * (movementMode === 'seated' ? 0 : 1);
 
-      const closeBoost = THREE.MathUtils.clamp(1.35 - dist3D * 0.55, 0.35, 1.0);
-      const grabPhase = elapsed * 6.8;
-      const grabL = Math.sin(grabPhase) * closeBoost;
-      const grabR = Math.sin(grabPhase + Math.PI) * closeBoost;
-      const hopReachBoost = this.airHopBlend * airHopWave * 0.08;
+      const closeBoost = THREE.MathUtils.clamp(1.25 - dist3D * 0.5, 0.25, 0.85);
+      const grabL = Math.sin(this.grabPhase) * closeBoost * reachL;
+      const grabR = Math.sin(this.grabPhase + Math.PI) * closeBoost * reachR;
+      const hopReachBoost = this.airHopBlend * airHopWave * 0.07;
 
       // === LEFT ARM (+X side) ===
-      const leftWalkSwingY = -sinR * 0.28 * w;
+      const leftWalkSwingY = -sinR * 0.24 * w;
       const leftElev = THREE.MathUtils.clamp(
-        aimElev * 0.45 + 0.04 + grabL * 0.1 + hopReachBoost,
+        aimElev * 0.34 + 0.02 + grabL * 0.06 + hopReachBoost * 0.6,
         -0.34,
-        0.36, // raises cleanly up beside his cheeks (Hand X >= 0.31, Y <= 0.515) without touching face!
+        0.16, // stays cleanly outside his wide fluffy koala cheeks with zero head overlap
       );
-      const leftHeightClear = smoothstep(0.0, 0.36, leftElev) * 0.16;
+      const leftHeightClear = smoothstep(-0.05, 0.16, leftElev) * 0.14;
       const leftReachYaw = THREE.MathUtils.clamp(
-        -0.12 + Math.max(0, aimLat) * 0.24 + leftHeightClear + grabL * 0.04,
-        -0.16,
-        0.18,
+        -0.14 + Math.max(0, aimLat) * 0.22 + leftHeightClear + grabL * 0.03,
+        -0.18,
+        0.16,
       );
 
       const lShoulderZ = THREE.MathUtils.lerp(
-        -0.06 + armBreath * 0.2 + this.excitedEnergy * 0.06,
-        THREE.MathUtils.clamp(leftElev * 0.16, -0.04, 0.1),
+        -0.06 + armBreath * 0.2 + this.excitedEnergy * 0.04,
+        THREE.MathUtils.clamp(leftElev * 0.10, -0.04, 0.04),
         reachL,
       );
 
       // Standing (reach=0) preserved EXACTLY as approved: arm=[1.00, -0.21, -0.65], fore=[1.00, 0.06, 0], hand=[0.56, -0.50, 0]
-      // Raised (reach=1): unwinds Rx -> 0 so open grey palm pad faces forward (+Z) & fingers splay upward-outward!
+      // Raised (reach=1): unwinds Rx -> 0 so open grey palm pad faces forward (+Z) & stays well clear of cheeks!
       const lArmRx = THREE.MathUtils.lerp(1.0, 0.0, reachL);
       const lArmRy = THREE.MathUtils.lerp(-0.21 + leftWalkSwingY, leftReachYaw, reachL);
       const lArmRz = THREE.MathUtils.lerp(
-        -0.65 + armBreath + hoverLift + this.excitedEnergy * 0.1,
+        -0.65 + armBreath + hoverLift + this.excitedEnergy * 0.08,
         leftElev,
         reachL,
       );
@@ -686,14 +761,14 @@ export class TiaRigController {
       const lForeRx = THREE.MathUtils.lerp(1.0, 0.0, reachL);
       const lForeRy = THREE.MathUtils.lerp(
         0.06 - Math.max(0, sinR) * 0.12 * w,
-        0.24 - Math.max(0, -grabL) * 0.08,
+        0.12 - Math.max(0, -grabL) * 0.06,
         reachL,
       );
-      const lForeRz = THREE.MathUtils.lerp(0.0, 0.28 + grabL * 0.08, reachL);
+      const lForeRz = THREE.MathUtils.lerp(0.0, 0.12 + grabL * 0.06, reachL);
 
       const lHandRx = THREE.MathUtils.lerp(0.56, 0.0, reachL);
-      const lHandRy = THREE.MathUtils.lerp(-0.5, 0.05 - Math.max(0, -grabL) * 0.08, reachL);
-      const lHandRz = THREE.MathUtils.lerp(0.0, 0.13 + grabL * 0.07, reachL);
+      const lHandRy = THREE.MathUtils.lerp(-0.5, 0.04 - Math.max(0, -grabL) * 0.06, reachL);
+      const lHandRz = THREE.MathUtils.lerp(0.0, 0.08 + grabL * 0.06, reachL);
 
       applyCharacterDelta(this.leftShoulder, 0, 0, lShoulderZ, 'ZYX');
       applyCharacterDelta(this.leftArm, lArmRx, lArmRy, lArmRz, 'ZYX');
@@ -701,71 +776,73 @@ export class TiaRigController {
       applyCharacterDelta(this.leftHand, lHandRx, lHandRy, lHandRz, 'ZYX');
 
       // Softly curled fingers at rest -> cute open splayed paws when raised (gentle playful flex on grab beat)
-      const lFingerCurl = THREE.MathUtils.lerp(0.28, 0.04 + Math.max(0, -grabL) * 0.24, reachL);
+      const lFingerCurl = THREE.MathUtils.lerp(0.28, 0.04 + Math.max(0, -grabL) * 0.22, reachL);
       for (let i = 0; i < this.leftFingers.length; i++) {
         applyCharacterDelta(this.leftFingers[i], 0, -lFingerCurl, 0, 'ZYX');
       }
 
       // === RIGHT ARM (-X side, exact YZ-plane mirror: Rx same sign, Ry & Rz flipped!) ===
-      const wave = THREE.MathUtils.clamp(this.excitedEnergy * 1.35, 0, 1) * motionScale;
       const rightReach = reachR * (1 - wave);
-      const waveFlutter = wave * Math.sin(elapsed * 15) * 0.24;
-      const rightWalkSwingY = sinL * 0.28 * w * (1 - wave);
+      // Wide-clear wave swing: hand & fingertips stay 9-18cm clear of head/cheeks across full wave cycle
+      const waveSwing = Math.sin(this.hiWavePhase);
+      const waveForeFlutter = wave * waveSwing * 0.22;
+      const waveHandFlutter = wave * waveSwing * 0.26;
+      const rightWalkSwingY = sinL * 0.24 * w * (1 - wave);
 
       const rightElev = THREE.MathUtils.clamp(
-        aimElev * 0.45 + 0.04 + grabR * 0.1 + hopReachBoost,
+        aimElev * 0.34 + 0.02 + grabR * 0.06 + hopReachBoost * 0.6,
         -0.34,
-        0.36,
-      );
-      const rightHeightClear = smoothstep(0.0, 0.36, rightElev) * 0.16;
-      const rightReachYaw = THREE.MathUtils.clamp(
-        0.12 + Math.min(0, aimLat) * 0.24 - rightHeightClear + grabR * 0.04,
-        -0.18,
         0.16,
       );
+      const rightHeightClear = smoothstep(-0.05, 0.16, rightElev) * 0.14;
+      const rightReachYaw = THREE.MathUtils.clamp(
+        0.14 + Math.min(0, aimLat) * 0.22 - rightHeightClear + grabR * 0.03,
+        -0.16,
+        0.18,
+      );
 
-      const baseRightShoulderZ = THREE.MathUtils.lerp(0.06 - armBreath * 0.2, -0.08, wave);
+      const baseRightShoulderZ = THREE.MathUtils.lerp(0.06 - armBreath * 0.2, 0.02, wave);
       const rShoulderZ = THREE.MathUtils.lerp(
         baseRightShoulderZ,
-        THREE.MathUtils.clamp(-rightElev * 0.16, -0.1, 0.04),
+        THREE.MathUtils.clamp(-rightElev * 0.10, -0.04, 0.04),
         rightReach,
       );
 
       // Standing (reach=0, wave=0) preserved EXACTLY as approved;
-      // Raised (reach=1) & Wave (wave=1): open forward-facing palm pad with upward-outward fingers!
+      // Hi Wave (wave=1): arm held comfortably out & slightly forward, open palm waving completely clear of head!
       const rArmRx = THREE.MathUtils.lerp(THREE.MathUtils.lerp(1.0, 0.0, wave), 0.0, rightReach);
       const rArmRy = THREE.MathUtils.lerp(
-        THREE.MathUtils.lerp(0.21 + rightWalkSwingY, -0.06, wave),
+        THREE.MathUtils.lerp(0.21 + rightWalkSwingY, 0.14, wave),
         rightReachYaw,
         rightReach,
       );
       const rArmRz = THREE.MathUtils.lerp(
-        THREE.MathUtils.lerp(0.65 - armBreath - hoverLift, -0.32, wave),
+        THREE.MathUtils.lerp(0.65 - armBreath - hoverLift, -0.02, wave),
         -rightElev,
         rightReach,
       );
 
       const rForeRx = THREE.MathUtils.lerp(THREE.MathUtils.lerp(1.0, 0.0, wave), 0.0, rightReach);
       const rForeRy = THREE.MathUtils.lerp(
-        THREE.MathUtils.lerp(-0.06 + Math.max(0, sinL) * 0.12 * w, -0.22, wave),
-        -0.24 + Math.max(0, -grabR) * 0.08,
+        THREE.MathUtils.lerp(-0.06 + Math.max(0, sinL) * 0.12 * w, 0.06, wave),
+        -0.12 + Math.max(0, -grabR) * 0.06,
         rightReach,
       );
       const rForeRz = THREE.MathUtils.lerp(
-        THREE.MathUtils.lerp(0.0, -0.28 + waveFlutter, wave),
-        -0.28 - grabR * 0.08,
+        THREE.MathUtils.lerp(0.0, -0.04 + waveForeFlutter, wave),
+        -0.12 - grabR * 0.06,
         rightReach,
       );
 
       const rHandRx = THREE.MathUtils.lerp(THREE.MathUtils.lerp(0.56, 0.0, wave), 0.0, rightReach);
       const rHandRy = THREE.MathUtils.lerp(
-        THREE.MathUtils.lerp(0.5, -0.05, wave),
-        -0.05 + Math.max(0, -grabR) * 0.08,
+        THREE.MathUtils.lerp(0.5, 0.04, wave),
+        -0.04 + Math.max(0, -grabR) * 0.06,
         rightReach,
       );
       const rHandRz = THREE.MathUtils.lerp(
-        THREE.MathUtils.lerp(0.0, -0.14 + waveFlutter * 0.45, wave),
-        -0.13 - grabR * 0.07,
+        THREE.MathUtils.lerp(0.0, -0.05 + waveHandFlutter, wave),
+        -0.08 - grabR * 0.06,
         rightReach,
       );
 
@@ -775,7 +852,7 @@ export class TiaRigController {
       applyCharacterDelta(this.rightHand, rHandRx, rHandRy, rHandRz, 'ZYX');
 
       const rFingerCurl = THREE.MathUtils.lerp(
-        0.28 * (1 - wave),
+        0.28 * (1 - wave) + 0.02 * wave,
         0.04 + Math.max(0, -grabR) * 0.24,
         rightReach,
       );

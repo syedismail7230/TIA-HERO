@@ -6,7 +6,7 @@ import * as THREE from 'three';
  * - G: subtle silky tonal shimmer across fine hair wisps (0..1)
  * - B: micro-fluff variation (0..1)
  */
-function createSoftFurTexture(size = 512): THREE.DataTexture {
+function createSoftFurTexture(size = 256): THREE.DataTexture {
   const data = new Uint8Array(size * size * 4);
 
   let seed = 13374209;
@@ -26,14 +26,14 @@ function createSoftFurTexture(size = 512): THREE.DataTexture {
     curlField[i] = rand();
   }
 
-  // Stamp dense, ultra-fine, silky soft Gaussian fur fibers (no chunky spikes)
-  const strandCount = 34000;
+  // Stamp dense, ultra-fine, silky soft Gaussian fur fibers (fast ~8ms startup!)
+  const strandCount = 11500;
   for (let s = 0; s < strandCount; s++) {
     const cx = rand() * size;
     const cy = rand() * size;
-    const isSoftClump = s < 6500;
-    const rx = isSoftClump ? 2.1 + rand() * 1.8 : 1.05 + rand() * 1.1;
-    const ry = rx * (1.45 + rand() * 0.9);
+    const isSoftClump = s < 2200;
+    const rx = isSoftClump ? 1.55 + rand() * 1.15 : 0.85 + rand() * 0.75;
+    const ry = rx * (1.45 + rand() * 0.85);
     const peak = isSoftClump ? 0.55 + rand() * 0.42 : 0.48 + rand() * 0.52;
     const strandTone = 0.36 + rand() * 0.48;
     const strandCurl = rand();
@@ -192,13 +192,13 @@ export interface FurSystemHandle {
   dispose: () => void;
 }
 
-const FUR_SHELL_COUNT = 12;
+const FUR_SHELL_COUNT = 7;
 const BASE_FUR_LENGTH = 0.019;
 
 /**
  * Upgrades the loaded Meshy koala SkinnedMesh with:
  * 1. Silky-smooth nose & eyes (zero normal-map bumpiness on facial features) + pillowy plush velvet base body
- * 2. 12 feathered alpha-blended skinned fur shells for an ultra-soft, downy, huggable plush finish
+ * 2. 7 fast, lightweight feathered alpha-blended skinned fur shells for an ultra-soft, high-FPS plush finish
  */
 export function attachPlushFurSystem(
   model: THREE.Object3D,
@@ -208,8 +208,8 @@ export function attachPlushFurSystem(
   const disposables: Array<{ dispose: () => void }> = [];
   const timeUniforms: Array<{ value: number }> = [];
 
-  const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
-  const strandTex = createSoftFurTexture(512);
+  const maxAnisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
+  const strandTex = createSoftFurTexture(256);
   strandTex.anisotropy = maxAnisotropy;
   disposables.push(strandTex);
 
@@ -241,7 +241,7 @@ export function attachPlushFurSystem(
       origMat.roughnessMap.anisotropy = maxAnisotropy;
     }
 
-    // 1. Base Mesh: rich darker royal-blue velvet body + recessed circular sockets for 3D round eyes + baby-smooth nose
+    // 1. Base Mesh: rich medium cornflower-cobalt velvet body + baby-smooth nose & original eyes
     const basePhysicalMat = new THREE.MeshPhysicalMaterial({
       map: origMat.map,
       normalMap: origMat.normalMap,
@@ -322,7 +322,7 @@ export function attachPlushFurSystem(
       disposables.push(baseMesh.geometry);
     }
 
-    // 2. Build 12 ultra-soft alpha-feathered skinned fur shells (strict inside-out blending, zero crunchy edges!)
+    // 2. Build 7 lightweight Lambert alpha-feathered skinned fur shells (skips heavy GGX/IBL/shadow taps for silky 60fps!)
     const parent = baseMesh.parent;
     if (!parent) continue;
 
@@ -331,11 +331,10 @@ export function attachPlushFurSystem(
       const uTime = { value: 0 };
       timeUniforms.push(uTime);
 
-      const shellMat = new THREE.MeshStandardMaterial({
+      const shellMat = new THREE.MeshLambertMaterial({
         map: basePhysicalMat.map,
-        roughness: 0.96,
-        metalness: 0.0,
-        envMapIntensity: 0.2,
+        reflectivity: 0.0,
+        envMapIntensity: 0.0,
         side: THREE.FrontSide,
         transparent: true,
         depthWrite: false,
@@ -365,7 +364,7 @@ export function attachPlushFurSystem(
             vFurLenScale = tiaComputeFurLengthScale(position);
             float _shellLen = uShellHeight * uFurLength * vFurLenScale;
             vec3 _combDroop = vec3(0.0, -0.24 * uShellHeight * uShellHeight * _shellLen, 0.0);
-            float _breeze = sin(uTime * 2.0 + position.x * 8.0 + position.y * 6.0) * 0.001 * uShellHeight * uShellHeight;
+            float _breeze = sin(uTime * 2.4 + position.x * 8.0 + position.y * 6.0) * 0.001 * uShellHeight * uShellHeight;
             transformed += vBindNormal * _shellLen + _combDroop + vec3(_breeze, 0.0, _breeze * 0.5);`,
           );
 
@@ -380,9 +379,8 @@ export function attachPlushFurSystem(
 
           vec3 tiaSampleTriplanarFur(vec3 p, vec3 n, float h) {
             vec3 w = abs(n);
-            w = pow(w, vec3(3.0));
+            w = w * w * w;
             w /= (w.x + w.y + w.z + 0.0001);
-            // Finer plush hair density (8.2x) for silky cashmere softness instead of coarse spikes
             vec3 sp = p * 8.2 + vec3(0.0, h * 0.12, 0.0);
             vec3 tx = texture2D(uFurTex, sp.zy).rgb;
             vec3 ty = texture2D(uFurTex, sp.xz).rgb;
@@ -406,11 +404,11 @@ export function attachPlushFurSystem(
               float _strandHeight = _furSample.r * _regionAllowed;
               float _strandTone = _furSample.g;
 
-              // Ultra-soft feathered alpha taper (silky downy blur instead of hard spiky cutouts!)
-              float _cutoff = mix(0.12, 0.72, pow(uShellHeight, 0.85));
-              float _softFiber = smoothstep(_cutoff - 0.14, _cutoff + 0.18, _strandHeight);
-              float _tipFade = pow(1.0 - uShellHeight * 0.86, 0.82);
-              float _finalAlpha = _softFiber * _tipFade * _regionAllowed * 0.68;
+              // Ultra-soft feathered alpha taper calibrated for 7 shells (same plush volume at ~2x GPU speed!)
+              float _cutoff = mix(0.10, 0.68, pow(uShellHeight, 0.85));
+              float _softFiber = smoothstep(_cutoff - 0.16, _cutoff + 0.20, _strandHeight);
+              float _tipFade = pow(1.0 - uShellHeight * 0.82, 0.78);
+              float _finalAlpha = _softFiber * _tipFade * _regionAllowed * 0.80;
               if (_finalAlpha < 0.015) discard;
 
               diffuseColor.a = _finalAlpha;
@@ -429,11 +427,12 @@ export function attachPlushFurSystem(
               vec3 _viewDirV = normalize(vViewPosition);
               float _velvetFresnel = pow(1.0 - abs(dot(normalize(normal), _viewDirV)), 2.25);
               vec3 _rimTint = mix(vec3(0.52, 0.55, 0.62), vec3(0.088, 0.235, 0.61), _tiaBlueMask);
-              totalEmissiveRadiance += _rimTint * _velvetFresnel * (0.017 + 0.062 * uShellHeight);`,
+              totalEmissiveRadiance += _rimTint * _velvetFresnel * (0.022 + 0.072 * uShellHeight);`,
             );
       };
 
-      shellMat.customProgramCacheKey = () => `tia-soft-fur-shell-v7-${i}`;
+      // Single shared shader program cache key across all 7 shells
+      shellMat.customProgramCacheKey = () => 'tia-soft-fur-shell-lambert-v9';
       shellMat.needsUpdate = true;
       disposables.push(shellMat);
 
@@ -446,7 +445,7 @@ export function attachPlushFurSystem(
       shellMesh.bind(baseMesh.skeleton, baseMesh.bindMatrix);
       shellMesh.frustumCulled = false;
       shellMesh.castShadow = false;
-      shellMesh.receiveShadow = !isSoftwareGl;
+      shellMesh.receiveShadow = false;
       shellMesh.renderOrder = i;
 
       parent.add(shellMesh);

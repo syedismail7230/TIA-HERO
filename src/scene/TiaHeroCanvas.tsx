@@ -109,7 +109,7 @@ export function TiaHeroCanvas({
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 0.9;
     renderer.setPixelRatio(
-      isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2),
+      isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5),
     );
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -245,6 +245,7 @@ export function TiaHeroCanvas({
 
         modelLoaded = true;
         revealProgress = 0;
+        rigRef.current.triggerHiWave(true);
         propsRef.current.onLoadStateChange({ status: 'ready', progress: 100 });
       },
       (event) => {
@@ -330,7 +331,7 @@ export function TiaHeroCanvas({
       updatePointerFromEvent(e.clientX, e.clientY);
 
       const now = performance.now();
-      if (now - lastRaycastMs < 24 || !modelLoaded) return;
+      if (now - lastRaycastMs < 8 || !modelLoaded) return;
       lastRaycastMs = now;
 
       hasActiveCursor = projectCursorTo3D();
@@ -538,7 +539,7 @@ export function TiaHeroCanvas({
         const targetPosY = _camTargetPos.y + pointerY * (parallaxFactor * 0.45);
         const targetPosZ = _camTargetPos.z;
 
-        const camLambda = 3.8;
+        const camLambda = 5.2;
         camera.position.x = THREE.MathUtils.damp(camera.position.x, targetPosX, camLambda, dt);
         camera.position.y = THREE.MathUtils.damp(camera.position.y, targetPosY, camLambda, dt);
         camera.position.z = THREE.MathUtils.damp(camera.position.z, targetPosZ, camLambda, dt);

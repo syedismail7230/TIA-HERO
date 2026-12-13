@@ -69,7 +69,7 @@ export class StudioStage {
     this.keyLight.position.set(2.9, 4.6, 4.0);
     if (!isSoftwareGl) {
       this.keyLight.castShadow = true;
-      this.keyLight.shadow.mapSize.set(1024, 1024);
+      this.keyLight.shadow.mapSize.set(512, 512);
       this.keyLight.shadow.camera.near = 0.5;
       this.keyLight.shadow.camera.far = 16;
       const d = 3.6;

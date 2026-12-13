@@ -1,0 +1,11 @@
+/models/*
+  Cache-Control: public, max-age=31536000, immutable
+  Access-Control-Allow-Origin: *
+
+/cursor.png
+  Cache-Control: public, max-age=31536000, immutable
+  Access-Control-Allow-Origin: *
+
+/preloader.gif
+  Cache-Control: public, max-age=31536000, immutable
+  Access-Control-Allow-Origin: *

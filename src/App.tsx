@@ -266,40 +266,43 @@ export default function App() {
         style={{ transform: 'translate3d(-100px, -100px, 0)' }}
       />
 
-      {/* Animated Brand Preloader (./preloader.gif) */}
-      {loadState.status !== 'ready' && (
-        <div
-          className={`fixed inset-0 z-30 flex items-center justify-center ${
-            embedConfig.transparentBg ? 'bg-transparent' : 'bg-white'
-          }`}
-          role="status"
-          aria-live="polite"
-        >
-          {loadState.status === 'loading' ? (
-            <img
-              src="./preloader.gif"
-              alt="Loading..."
-              draggable={false}
-              className={`h-auto w-64 max-w-[75vw] select-none sm:w-80 ${
-                embedConfig.transparentBg ? 'mix-blend-multiply' : ''
-              }`}
-            />
-          ) : (
-            <div className="flex flex-col items-center gap-3 text-center">
-              <p className="text-sm text-slate-600">
-                {loadState.errorMessage || 'Failed to load 3D model.'}
-              </p>
-              <button
-                type="button"
-                onClick={() => window.location.reload()}
-                className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white cursor-pointer"
-              >
-                Retry
-              </button>
-            </div>
-          )}
-        </div>
-      )}
+      {/* Animated Brand Preloader (./preloader.gif) with silky fade-out */}
+      <div
+        className={`fixed inset-0 z-30 flex items-center justify-center transition-opacity duration-250 ease-out ${
+          embedConfig.transparentBg ? 'bg-transparent' : 'bg-white'
+        } ${
+          loadState.status === 'ready'
+            ? 'pointer-events-none opacity-0'
+            : 'opacity-100'
+        }`}
+        role="status"
+        aria-live="polite"
+        aria-hidden={loadState.status === 'ready'}
+      >
+        {loadState.status === 'error' ? (
+          <div className="flex flex-col items-center gap-3 text-center">
+            <p className="text-sm text-slate-600">
+              {loadState.errorMessage || 'Failed to load 3D model.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => window.location.reload()}
+              className="rounded-lg bg-slate-900 px-4 py-2 text-xs font-medium text-white cursor-pointer"
+            >
+              Retry
+            </button>
+          </div>
+        ) : (
+          <img
+            src="./preloader.gif"
+            alt="Loading..."
+            draggable={false}
+            className={`h-auto w-64 max-w-[75vw] select-none sm:w-80 ${
+              embedConfig.transparentBg ? 'mix-blend-multiply' : ''
+            }`}
+          />
+        )}
+      </div>
     </main>
   );
 }
