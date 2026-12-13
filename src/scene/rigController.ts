@@ -135,6 +135,7 @@ export class TiaRigController {
   private currentSpeed = 0;
   private walkBlend = 0;
   private stridePhase = 0;
+  private isChasingMove = false;
 
   // Steering waypoints for roam / click-walk
   private targetX = 0;
@@ -330,6 +331,7 @@ export class TiaRigController {
     this.targetX = 0;
     this.targetZ = 0;
     this.hasUserWaypoint = false;
+    this.isChasingMove = false;
     this.roamPauseTimer = 0.5;
   }
 
@@ -451,10 +453,11 @@ export class TiaRigController {
         desiredSpeed = 0;
       }
     } else if (movementMode === 'chase') {
+      const chaseLimit = MAX_WALK_RADIUS - 0.16;
       if (hasActiveCursor) {
         const distFromCenter = Math.hypot(this.smoothWorldCursorX, this.smoothWorldCursorZ);
-        if (distFromCenter > MAX_WALK_RADIUS) {
-          const s = MAX_WALK_RADIUS / distFromCenter;
+        if (distFromCenter > chaseLimit) {
+          const s = chaseLimit / distFromCenter;
           this.targetX = this.smoothWorldCursorX * s;
           this.targetZ = this.smoothWorldCursorZ * s;
         } else {
@@ -466,29 +469,42 @@ export class TiaRigController {
       const dx = this.targetX - this.posX;
       const dz = this.targetZ - this.posZ;
       const dist = Math.hypot(dx, dz);
-      const stopDist = this.smoothWorldCursorY > 1.32 ? 0.34 : 0.44;
-      // Pause walking briefly during active Hi wave so he faces viewer and says hi clearly
-      const moveRamp =
-        hasActiveCursor && this.excitedEnergy < 0.45 && this.hiWaveTimer <= 0.45
-          ? smoothstep(stopDist * 0.75, stopDist + 0.28, dist)
-          : 0;
+      const stopDist = this.smoothWorldCursorY > 1.32 ? 0.42 : 0.50;
 
-      // Blend smoothly between walking heading and camera/cursor-facing heading (zero 180° flip overhead)
+      // Hysteresis prevents micro-stepping/vibration when cursor hovers right on him or at the edge!
+      if (!hasActiveCursor || this.excitedEnergy >= 0.45 || this.hiWaveTimer > 0.45) {
+        this.isChasingMove = false;
+      } else if (!this.isChasingMove && dist > stopDist + 0.15) {
+        this.isChasingMove = true;
+      } else if (this.isChasingMove && dist < stopDist - 0.04) {
+        this.isChasingMove = false;
+      }
+
+      const moveRamp = this.isChasingMove
+        ? smoothstep(stopDist - 0.04, stopDist + 0.34, dist)
+        : 0;
+
+      // 100% continuous heading blend (zero hard jump when cursor crosses over him or edge!)
       const cameraFaceHeading = Math.atan2(
-        this.smoothCursorX * 0.75 - this.posX * 0.22,
-        2.9 - this.posZ * 0.2,
+        this.smoothCursorX * 0.65 - this.posX * 0.20,
+        3.1 - this.posZ * 0.2,
       );
-      const cursorFaceHeading =
-        hasActiveCursor && horizDistToCursor > 0.28
-          ? Math.atan2(toCursorX, Math.max(0.25, toCursorZ))
-          : cameraFaceHeading;
-      const walkHeading = dist > 0.08 ? Math.atan2(dx, dz) : cursorFaceHeading;
+      const rawCursorFaceHeading = Math.atan2(toCursorX, Math.max(0.45, toCursorZ));
+      const cursorFaceBlend = hasActiveCursor
+        ? smoothstep(0.28, 0.72, horizDistToCursor)
+        : 0;
+      const cursorFaceHeading = normalizeAngle(
+        cameraFaceHeading +
+          normalizeAngle(rawCursorFaceHeading - cameraFaceHeading) * cursorFaceBlend,
+      );
+
+      const walkHeading = dist > 0.14 ? Math.atan2(dx, dz) : cursorFaceHeading;
       const targetHeading = normalizeAngle(
         cursorFaceHeading + normalizeAngle(walkHeading - cursorFaceHeading) * moveRamp,
       );
 
       const headingErr = normalizeAngle(targetHeading - this.heading);
-      const turnRate = THREE.MathUtils.lerp(8.5, 13.5, moveRamp);
+      const turnRate = THREE.MathUtils.lerp(6.8, 11.2, moveRamp);
       this.heading = normalizeAngle(
         this.heading + headingErr * (1 - Math.exp(-turnRate * safeDt)),
       );
@@ -566,20 +582,27 @@ export class TiaRigController {
     const localLeft = relWorldX * cosH - relWorldZ * sinH;
     const dist3D = Math.hypot(relWorldX, relWorldY, relWorldZ);
 
-    const forwardClamped = Math.max(0.42, localForward);
+    const forwardClamped = Math.max(0.55, localForward);
     const rawAimElev = THREE.MathUtils.clamp(
       Math.atan2(relWorldY + 0.05, Math.hypot(forwardClamped, localLeft * 0.45)),
       -0.46,
       1.02,
     );
-    const rawAimLat = THREE.MathUtils.clamp(
+    // Smoothly calm lateral aim when cursor sits directly on him (prevents left/right head & body jitter)
+    const directAimLat = THREE.MathUtils.clamp(
       Math.atan2(localLeft, forwardClamped),
       -0.74,
       0.74,
     );
+    const closeCalmBlend = smoothstep(0.18, 0.52, horizDistToCursor);
+    const rawAimLat = THREE.MathUtils.lerp(
+      THREE.MathUtils.clamp(this.smoothCursorX * 0.22, -0.25, 0.25),
+      directAimLat,
+      closeCalmBlend,
+    );
     // Responsive aim damping prevents snaps without introducing sluggish lag
-    this.smoothAimElev = THREE.MathUtils.damp(this.smoothAimElev, rawAimElev, 13.5, safeDt);
-    this.smoothAimLat = THREE.MathUtils.damp(this.smoothAimLat, rawAimLat, 13.5, safeDt);
+    this.smoothAimElev = THREE.MathUtils.damp(this.smoothAimElev, rawAimElev, 11.0, safeDt);
+    this.smoothAimLat = THREE.MathUtils.damp(this.smoothAimLat, rawAimLat, 11.0, safeDt);
     const aimElev = this.smoothAimElev;
     const aimLat = this.smoothAimLat;
 

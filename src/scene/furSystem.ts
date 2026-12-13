@@ -308,11 +308,11 @@ vec3 tiaRefineSmoothFace(
     // Base dark lash rim around eye oval
     col = mix(col, vec3(0.004, 0.005, 0.009), outerEyeMask);
 
-    // Closed eyelid plush skin fill (visible during blinks & happy eye-squints!)
+    // Closed eyelid plush blue fur fill (visible during blinks & happy eye-squints!)
     float closedUpper = outerEyeMask * smoothstep(-0.002, 0.0025, ery - upperLidY);
     float closedLower = outerEyeMask * (1.0 - smoothstep(-0.0025, 0.002, ery - lowerLidY));
-    vec3 upperLidCol = mix(paleEyePatchLin * 0.96, paleEyePatchLin * 0.78, smoothstep(0.045, -0.020, ery));
-    vec3 lowerLidCol = mix(creamLin * 0.86, paleEyePatchLin * 0.90, smoothstep(-0.048, -0.005, ery));
+    vec3 upperLidCol = mix(vec3(0.062, 0.215, 0.585), vec3(0.032, 0.128, 0.425), smoothstep(0.045, -0.020, ery));
+    vec3 lowerLidCol = mix(vec3(0.042, 0.160, 0.495), vec3(0.064, 0.218, 0.590), smoothstep(-0.048, -0.005, ery));
     col = mix(col, upperLidCol, closedUpper * smoothstep(0.02, 0.14, uBlink));
     col = mix(col, lowerLidCol, closedLower * smoothstep(0.02, 0.14, max(uBlink, uHappySquint)));
 

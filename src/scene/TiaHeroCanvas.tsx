@@ -141,8 +141,8 @@ export function TiaHeroCanvas({
     const characterPivot = new THREE.Group();
     scene.add(characterPivot);
 
-    // Simplified collision proxy attached to characterPivot for zero-lag raycasting
-    const proxyGeo = new THREE.CylinderGeometry(0.54, 0.58, 1.56, 16);
+    // Simplified collision proxy attached to characterPivot for stable, flicker-free raycasting
+    const proxyGeo = new THREE.CylinderGeometry(0.58, 0.62, 1.56, 16);
     const proxyMat = new THREE.MeshBasicMaterial({ visible: false });
     const hitProxy = new THREE.Mesh(proxyGeo, proxyMat);
     hitProxy.position.set(0, 0.78, 0);
@@ -274,40 +274,36 @@ export function TiaHeroCanvas({
     const projectCursorTo3D = (): boolean => {
       raycaster.setFromCamera(_rayMouse, camera);
 
-      // Horizontal normal pointing from stage center toward camera
-      _airPlaneNormal.set(
-        camera.position.x - charPosRef.current.x * 0.25,
-        0,
-        camera.position.z - charPosRef.current.z * 0.25,
-      );
+      // Stable horizontal normal facing camera from stage center (decoupled from charPos to prevent feedback vibration!)
+      _airPlaneNormal.set(camera.position.x, 0, camera.position.z);
       if (_airPlaneNormal.lengthSq() < 0.0001) {
         _airPlaneNormal.set(0, 0, 1);
       } else {
         _airPlaneNormal.normalize();
       }
 
-      // Place vertical 3D chase plane slightly in front of the character so outstretched paws land on cursor
+      // Anchor vertical 3D chase plane cleanly at stage front so moving character never wobbles its own target
       _airPlaneOrigin.set(
-        charPosRef.current.x * 0.25 + _airPlaneNormal.x * 0.34,
+        _airPlaneNormal.x * 0.34,
         0,
-        charPosRef.current.z * 0.25 + _airPlaneNormal.z * 0.34,
+        _airPlaneNormal.z * 0.34,
       );
       _airPlane.setFromNormalAndCoplanarPoint(_airPlaneNormal, _airPlaneOrigin);
 
       const hitAir = raycaster.ray.intersectPlane(_airPlane, _airHit);
       if (!hitAir) return false;
 
-      let wx = THREE.MathUtils.clamp(_airHit.x, -2.05, 2.05);
+      let wx = THREE.MathUtils.clamp(_airHit.x, -1.88, 1.88);
       const wy = THREE.MathUtils.clamp(_airHit.y, 0.2, 2.45);
-      let wz = THREE.MathUtils.clamp(_airHit.z, -1.6, 1.6);
+      let wz = THREE.MathUtils.clamp(_airHit.z, -1.45, 1.45);
 
       // When cursor dips low toward the bottom foreground, gently allow depth follow onto the foreground floor
       if (_airHit.y < 0.35 && raycaster.ray.intersectPlane(_groundPlane, _floorHit)) {
         const floorDist = Math.hypot(_floorHit.x, _floorHit.z);
-        if (floorDist < 2.2) {
+        if (floorDist < 2.05) {
           const blend = THREE.MathUtils.clamp((0.35 - _airHit.y) / 0.45, 0, 0.65);
-          wx = THREE.MathUtils.lerp(wx, THREE.MathUtils.clamp(_floorHit.x, -2.05, 2.05), blend);
-          wz = THREE.MathUtils.lerp(wz, THREE.MathUtils.clamp(_floorHit.z, -1.6, 1.6), blend);
+          wx = THREE.MathUtils.lerp(wx, THREE.MathUtils.clamp(_floorHit.x, -1.88, 1.88), blend);
+          wz = THREE.MathUtils.lerp(wz, THREE.MathUtils.clamp(_floorHit.z, -1.45, 1.45), blend);
         }
       }
 
