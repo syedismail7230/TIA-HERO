@@ -149,10 +149,6 @@ float tiaComputeSmoothFaceMask(vec3 bindPos) {
   vec3 eyeDelta = vec3((ax - 0.133) / 0.070, (bindPos.y - 0.676) / 0.066, (bindPos.z - 0.195) / 0.13);
   float eyeMask = 1.0 - smoothstep(0.68, 1.15, length(eyeDelta));
 
-  // Animated eyebrow zone (keep forehead fur softly trimmed so live brows read crisply)
-  vec3 browDelta = vec3((ax - 0.130) / 0.072, (bindPos.y - 0.804) / 0.044, (bindPos.z - 0.175) / 0.12);
-  float browMask = (1.0 - smoothstep(0.62, 1.15, length(browDelta))) * 0.78;
-
   // Exact measured plump koala nose zone (centered at x=0, y=0.625)
   vec3 noseDelta = vec3(ax / 0.066, (bindPos.y - 0.625) / 0.074, (bindPos.z - 0.220) / 0.13);
   float noseMask = 1.0 - smoothstep(0.68, 1.15, length(noseDelta));
@@ -161,7 +157,7 @@ float tiaComputeSmoothFaceMask(vec3 bindPos) {
   vec3 mouthDelta = vec3(ax / 0.112, (bindPos.y - 0.535) / 0.052, (bindPos.z - 0.205) / 0.13);
   float mouthMask = 1.0 - smoothstep(0.65, 1.12, length(mouthDelta));
 
-  return clamp(max(max(eyeMask, browMask), max(noseMask, mouthMask)), 0.0, 1.0);
+  return clamp(max(eyeMask, max(noseMask, mouthMask)), 0.0, 1.0);
 }
 
 float tiaComputeFurLengthScale(vec3 bindPos) {
@@ -186,8 +182,12 @@ float tiaComputeFurLengthScale(vec3 bindPos) {
     (1.0 - smoothstep(0.46, 0.54, bindPos.y)) *
     smoothstep(0.30, 0.38, bindPos.y);
 
+  // Keep forehead brow fur softly plush & neat (never shaved bald!)
+  vec3 browNeatDelta = vec3((ax - 0.130) / 0.072, (bindPos.y - 0.794) / 0.046, (bindPos.z - 0.155) / 0.12);
+  float browNeat = (1.0 - smoothstep(0.55, 1.10, length(browNeatDelta))) * 0.34;
+
   float faceProtect = clamp(tiaComputeSmoothFaceMask(bindPos) + clawClear * 0.72, 0.0, 1.0);
-  float baseLen = 0.88 + earBoost * 0.54 + crownBoost * 0.34 + chestBoost * 0.16;
+  float baseLen = (0.88 + earBoost * 0.54 + crownBoost * 0.34 + chestBoost * 0.16) * (1.0 - browNeat);
   return baseLen * (1.0 - faceProtect);
 }
 `;
@@ -258,12 +258,85 @@ vec3 tiaDeformEarNormal(vec3 nrm, vec3 bindPos) {
 }
 `;
 
+/**
+ * Shared animated plush jet-black eyebrow SDF + static-brow forehead cleanup
+ * Used identically on BOTH basePhysicalMat AND all 7 volumetric fur shells so the eyebrows
+ * grow as real velvety black fur right inside his royal-blue forehead fur (zero bald patch, zero white blotch!).
+ */
+const BROW_SDF_GLSL = /* glsl */ `
+uniform float uBrowRaise;
+uniform float uBrowTilt;
+
+float tiaEvalEyeRimOval(vec3 bindPos) {
+  float ax = abs(bindPos.x);
+  float ex = ax - 0.133;
+  float ey = bindPos.y - 0.676;
+  float erx = ex * 0.9982 + ey * 0.0600;
+  float ery = -ex * 0.0600 + ey * 0.9982;
+  return length(vec2(erx / 0.0585, ery / 0.0550));
+}
+
+// Exact slanted capsule covering 100% of the baked static GLB eyebrow (diffuse + normal-map ridge + fringe)
+float tiaStaticBrowEraseZone(vec3 bindPos) {
+  float ax = abs(bindPos.x);
+  float y = bindPos.y;
+  float zMask = smoothstep(0.072, 0.105, bindPos.z);
+  float rimOval = tiaEvalEyeRimOval(bindPos);
+  // Slopes cleanly along the exact measured baked brow path: (0.112, 0.804) -> (0.198, 0.768)
+  float t = clamp((ax - 0.112) / 0.086, 0.0, 1.0);
+  float cx = 0.112 + t * 0.086;
+  float cy = mix(0.804, 0.768, t) + 0.008 * sin(t * 3.14159);
+  vec2 d = vec2((ax - cx) / 0.032, (y - cy) / 0.028);
+  float capsule = 1.0 - smoothstep(0.68, 1.25, length(d));
+  return capsule * smoothstep(1.06, 1.18, rimOval) * zMask;
+}
+
+// Replaces the raw ungraded baked eyebrow pixels with the exact measured surrounding forehead blue
+// BEFORE tiaGradeReferenceColor runs, so base skin and all 7 fur shells match seamlessly with zero seams!
+vec3 tiaCleanRawStaticBrow(vec3 bindPos, vec3 rawLinCol, out float outZone) {
+  outZone = tiaStaticBrowEraseZone(bindPos);
+  if (outZone <= 0.001) return rawLinCol;
+  // Exact linear equivalent of measured surrounding forehead texture sRGB(104, 156, 218)
+  vec3 rawForeheadBlue = vec3(0.138, 0.332, 0.703);
+  return mix(rawLinCol, rawForeheadBlue, outZone);
+}
+
+// Smooth round-capped plush koala eyebrow SDF (0..1)
+float tiaEvalAnimatedBrow(vec3 bindPos) {
+  float zMask = smoothstep(0.075, 0.115, bindPos.z);
+  if (zMask <= 0.001) return 0.0;
+
+  float x = bindPos.x;
+  float y = bindPos.y;
+  float ax = abs(x);
+  float sideSign = x >= 0.0 ? 1.0 : -1.0;
+
+  float halfW = 0.044;
+  float centerX = 0.130;
+  float bu = (ax - centerX) / halfW;
+  float buClamped = clamp(bu, -1.0, 1.0);
+
+  float sideLift = uBrowRaise * 0.017 + uBrowTilt * sideSign * 0.010;
+  float archAmt = 0.015 + max(0.0, uBrowRaise) * 0.007;
+  float closestX = centerX + buClamped * halfW;
+  float closestY =
+    0.785 +
+    sideLift +
+    archAmt * (1.0 - buClamped * buClamped) -
+    0.011 * buClamped -
+    0.004 * (uBrowTilt * sideSign) * buClamped;
+
+  // Plump rounded inner end tapering gently to a soft rounded outer tip
+  float radius = mix(0.0108, 0.0068, smoothstep(-0.35, 1.0, buClamped));
+  float d = length(vec2(ax - closestX, y - closestY));
+  return (1.0 - smoothstep(radius * 0.56, radius + 0.0036, d)) * zMask;
+}
+`;
+
 const SMOOTH_FACE_SDF_GLSL = /* glsl */ `
 uniform float uBlink;
 uniform float uHappySquint;
 uniform vec2 uEyeLook;
-uniform float uBrowRaise;
-uniform float uBrowTilt;
 uniform float uSmile;
 uniform float uMouthOpen;
 uniform float uBlush;
@@ -274,72 +347,49 @@ vec3 tiaRefineSmoothFace(
   out float outEyeGlass,
   out float outNoseSatin,
   out float outSmileSmooth,
-  out float outCatchlight
+  out float outCatchlight,
+  out float outBrowMask
 ) {
   outEyeGlass = 0.0;
   outNoseSatin = 0.0;
   outSmileSmooth = 0.0;
   outCatchlight = 0.0;
+  outBrowMask = 0.0;
 
-  float frontMask = smoothstep(0.10, 0.165, bindPos.z);
-  if (frontMask <= 0.001) return linCol;
+  float frontMask = smoothstep(0.095, 0.155, bindPos.z);
+  float browFrontMask = smoothstep(0.070, 0.110, bindPos.z);
+  if (browFrontMask <= 0.001) return linCol;
 
   float x = bindPos.x;
   float y = bindPos.y;
   float ax = abs(x);
-  float sideSign = x >= 0.0 ? 1.0 : -1.0;
   vec3 col = linCol;
 
   // Linear-space graded plush tones for invisible seamless cleanup around animated features
   vec3 creamLin = vec3(0.71, 0.73, 0.76);
-  vec3 paleEyePatchLin = vec3(0.39, 0.48, 0.62);
-  vec3 blueBridgeLin = vec3(0.048, 0.165, 0.485);
+  vec3 blueBridgeLin = vec3(0.038, 0.138, 0.445);
 
-  // === 0. EXPRESSIVE ANIMATED EYEBROWS (|x| in [0.075..0.185], y around 0.77..0.84) ===
-  float browCleanZone =
-    (1.0 - smoothstep(0.056, 0.078, abs(ax - 0.130))) *
-    (1.0 - smoothstep(0.036, 0.054, abs(y - 0.800))) *
-    frontMask;
-
-  if (browCleanZone > 0.001) {
-    // Erase the static painted dark eyebrow cleanly into the surrounding forehead fur gradient
-    float maxC = max(col.r, max(col.g, col.b));
-    float isStaticBrow = 1.0 - smoothstep(0.03, 0.28, maxC);
-    float blueBlend = clamp(smoothstep(0.132, 0.175, ax) + smoothstep(0.802, 0.834, y) * 0.78, 0.0, 1.0);
-    vec3 foreheadBg = mix(paleEyePatchLin, blueBridgeLin, blueBlend);
-    col = mix(col, foreheadBg, browCleanZone * isStaticBrow);
-
-    // Animated arched brow curve: bu = -1 (inner) .. +1 (outer)
-    float bu = (ax - 0.130) / 0.054;
-    float sideLift = uBrowRaise * 0.019 + uBrowTilt * sideSign * 0.011;
-    float archAmt = 0.020 + max(0.0, uBrowRaise) * 0.008;
-    float browY = 0.794 + sideLift + archAmt * (1.0 - bu * bu) - 0.016 * bu - 0.005 * (uBrowTilt * sideSign) * bu;
-
-    float endTaper = sqrt(max(0.0, 1.0 - clamp(bu * bu, 0.0, 1.0)));
-    float browHalfThick = 0.0092 * mix(1.0, 0.54, smoothstep(-0.2, 1.0, bu)) * endTaper;
-    float browDist = abs(y - browY);
-    float browMask =
-      (1.0 - smoothstep(browHalfThick * 0.45, browHalfThick + 0.0036, browDist)) *
-      (1.0 - smoothstep(0.95, 1.04, abs(bu))) *
-      frontMask;
-
-    // Velvety dark espresso-charcoal animated eyebrow with subtle soft top highlight
-    vec3 browCol = mix(vec3(0.010, 0.013, 0.022), vec3(0.024, 0.030, 0.044), smoothstep(-0.006, 0.006, y - browY));
-    col = mix(col, browCol, browMask * 0.94);
-  }
-
-  // === 1. ANIMATED ROUND GLOSSY EYES (Gaze Tracking + Natural Blinking + Happy Squint!) ===
+  // Precompute eye oval coordinates
   float ex = ax - 0.133;
   float ey = y - 0.676;
   float ca = 0.9982; // cos(0.06)
   float sa = 0.0600; // sin(0.06)
   float erx = ex * ca + ey * sa;
   float ery = -ex * sa + ey * ca;
+  float rimOval = length(vec2(erx / 0.0585, ery / 0.0550));
 
+  // === 0. PAINT SOFT DARK-CHARCOAL ANIMATED BROW ===
+  float browMask = tiaEvalAnimatedBrow(bindPos);
+  if (browMask > 0.001) {
+    vec3 browCol = vec3(0.018, 0.020, 0.024);
+    col = mix(col, browCol, browMask);
+    outBrowMask = browMask;
+  }
+
+  // === 1. ANIMATED ROUND GLOSSY EYES (Gaze Tracking + Natural Blinking + Happy Squint!) ===
   float eyeCleanD = length(vec2(erx / 0.072, ery / 0.068));
   float eyeClean = (1.0 - smoothstep(0.84, 1.05, eyeCleanD)) * frontMask;
 
-  float rimOval = length(vec2(erx / 0.0585, ery / 0.0550));
   float lashThick = mix(0.036, 0.108, smoothstep(-0.020, 0.036, ery));
   float scleraOval = length(vec2(
     erx / (0.0585 * (1.0 - lashThick)),
@@ -640,12 +690,17 @@ export function attachPlushFurSystem(
         '\n' +
         ANATOMICAL_FUR_MASK_GLSL +
         '\n' +
+        BROW_SDF_GLSL +
+        '\n' +
         SMOOTH_FACE_SDF_GLSL +
         '\n' +
         shader.fragmentShader
           .replace(
             '#include <map_fragment>',
             `#include <map_fragment>
+            // Erase baked static GLB eyebrow into exact surrounding forehead blue BEFORE grading
+            float _sdfBrowErase = 0.0;
+            diffuseColor.rgb = tiaCleanRawStaticBrow(vBaseBindPos, diffuseColor.rgb, _sdfBrowErase);
             float _tiaFurMask = 0.0;
             float _tiaBlueMask = 0.0;
             float _tiaDarkFeature = 0.0;
@@ -653,26 +708,30 @@ export function attachPlushFurSystem(
             diffuseColor.rgb = tiaGradeReferenceColor(diffuseColor.rgb, _tiaFurMask, _tiaBlueMask, _tiaDarkFeature);
             // Soft pillowy undercoat shading (gentle depth, zero harsh crunch)
             diffuseColor.rgb *= mix(1.0, 0.88, _tiaFurMask * (1.0 - _smoothFaceZone * 0.75));
-            // Analytical round, baby-smooth eyes, nose & smile
+            // Analytical round, baby-smooth eyes, nose, smile & plush charcoal brows
             float _sdfEyeGlass = 0.0;
             float _sdfNoseSatin = 0.0;
             float _sdfSmileSmooth = 0.0;
             float _sdfCatchlight = 0.0;
+            float _sdfBrowMask = 0.0;
             diffuseColor.rgb = tiaRefineSmoothFace(
               vBaseBindPos,
               diffuseColor.rgb,
               _sdfEyeGlass,
               _sdfNoseSatin,
               _sdfSmileSmooth,
-              _sdfCatchlight
+              _sdfCatchlight,
+              _sdfBrowMask
             );`,
           )
           .replace(
             '#include <roughnessmap_fragment>',
             `#include <roughnessmap_fragment>
-            // Calibrated smooth surfaces: glossy glass eyes (0.06), satin nose (0.28), smooth smile (0.42), matte velvet fur (0.92)
-            float _baseRough = mix(0.92, 0.42, _tiaDarkFeature);
+            // Calibrated smooth surfaces: glossy glass eyes (0.06), satin nose (0.28), smooth smile (0.42), plush charcoal brows (0.90), velvet fur (0.92)
+            float _baseRough = mix(0.92, 0.42, _tiaDarkFeature * (1.0 - _sdfBrowErase));
+            _baseRough = mix(_baseRough, 0.92, _sdfBrowErase);
             _baseRough = mix(_baseRough, 0.42, _sdfSmileSmooth);
+            _baseRough = mix(_baseRough, 0.90, _sdfBrowMask);
             _baseRough = mix(_baseRough, 0.28, _sdfNoseSatin);
             roughnessFactor = mix(_baseRough, 0.06, _sdfEyeGlass);`,
           )
@@ -685,10 +744,17 @@ export function attachPlushFurSystem(
             '#include <normal_fragment_maps>',
             `vec3 _geomNormalSmooth = normal;
             #include <normal_fragment_maps>
-            // Flatten normal-map bumps 100% on eyes, nose & smile so they render baby-smooth!
-            float _sdfAnyFeature = clamp(_sdfEyeGlass + _sdfNoseSatin + _sdfSmileSmooth, 0.0, 1.0);
+            // Flatten normal-map bumps 100% on eyes, nose, smile & the entire erased baked brow ridge!
+            float _sdfAnyFeature = clamp(_sdfEyeGlass + _sdfNoseSatin + _sdfSmileSmooth + _sdfBrowMask + _sdfBrowErase, 0.0, 1.0);
             float _flattenNormal = clamp(max(max(_smoothFaceZone, _sdfAnyFeature), _tiaDarkFeature * 0.92), 0.0, 1.0);
             normal = normalize(mix(normal, _geomNormalSmooth, _flattenNormal));`,
+          )
+          .replace(
+            '#include <lights_physical_fragment>',
+            `#include <lights_physical_fragment>
+            #ifdef USE_SHEEN
+              material.sheenColor *= (1.0 - _sdfBrowMask);
+            #endif`,
           )
           .replace(
             '#include <emissivemap_fragment>',
@@ -697,7 +763,7 @@ export function attachPlushFurSystem(
             totalEmissiveRadiance += vec3(0.38, 0.40, 0.44) * _sdfCatchlight;`,
           );
     };
-    basePhysicalMat.customProgramCacheKey = () => 'tia-soft-base-expr-v10';
+    basePhysicalMat.customProgramCacheKey = () => 'tia-soft-base-expr-v15';
     basePhysicalMat.needsUpdate = true;
     baseMesh.material = basePhysicalMat;
     disposables.push(basePhysicalMat);
@@ -733,6 +799,8 @@ export function attachPlushFurSystem(
         shader.uniforms.uTime = uTime;
         shader.uniforms.uEarLeft = exprUniforms.uEarLeft;
         shader.uniforms.uEarRight = exprUniforms.uEarRight;
+        shader.uniforms.uBrowRaise = exprUniforms.uBrowRaise;
+        shader.uniforms.uBrowTilt = exprUniforms.uBrowTilt;
 
         shader.vertexShader =
           `
@@ -772,6 +840,7 @@ export function attachPlushFurSystem(
           varying vec3 vBindNormal;
           varying float vFurLenScale;
           ${REFERENCE_COLOR_GRADE_GLSL}
+          ${BROW_SDF_GLSL}
 
           vec3 tiaSampleTriplanarFur(vec3 p, vec3 n, float h) {
             vec3 w = abs(n);
@@ -788,10 +857,17 @@ export function attachPlushFurSystem(
             .replace(
               '#include <map_fragment>',
               `#include <map_fragment>
+              // Erase baked static GLB eyebrow BEFORE grading so fur shells match surrounding forehead 100% seamlessly
+              float _shellBrowErased = 0.0;
+              diffuseColor.rgb = tiaCleanRawStaticBrow(vBindPos, diffuseColor.rgb, _shellBrowErased);
+
               float _tiaFurMask = 0.0;
               float _tiaBlueMask = 0.0;
               float _tiaDarkFeature = 0.0;
               diffuseColor.rgb = tiaGradeReferenceColor(diffuseColor.rgb, _tiaFurMask, _tiaBlueMask, _tiaDarkFeature);
+
+              float _shellLiveBrow = tiaEvalAnimatedBrow(vBindPos);
+              _tiaFurMask = max(_tiaFurMask, _shellLiveBrow);
 
               float _regionAllowed = _tiaFurMask * smoothstep(0.08, 0.42, vFurLenScale);
               if (_regionAllowed < 0.02) discard;
@@ -814,21 +890,23 @@ export function attachPlushFurSystem(
               float _tuftShade = mix(0.95, 1.05, _strandTone);
               vec3 _tipTint = mix(vec3(0.88, 0.90, 0.93), vec3(0.105, 0.275, 0.665), _tiaBlueMask);
               diffuseColor.rgb = diffuseColor.rgb * _ao * _tuftShade;
-              diffuseColor.rgb = mix(diffuseColor.rgb, _tipTint, pow(uShellHeight, 1.9) * 0.14);`,
+              diffuseColor.rgb = mix(diffuseColor.rgb, _tipTint, pow(uShellHeight, 1.9) * 0.14);
+              // Soft dark-charcoal plush eyebrow hairs growing right out of his blue forehead fur!
+              diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.022, 0.025, 0.030) * _ao * _tuftShade, _shellLiveBrow);`,
             )
             .replace(
               '#include <emissivemap_fragment>',
               `#include <emissivemap_fragment>
-              // Soft velvety cobalt halo on grazing silhouette angles
+              // Soft velvety cobalt halo on grazing silhouette angles (softened on charcoal brow hairs)
               vec3 _viewDirV = normalize(vViewPosition);
               float _velvetFresnel = pow(1.0 - abs(dot(normalize(normal), _viewDirV)), 2.25);
               vec3 _rimTint = mix(vec3(0.52, 0.55, 0.62), vec3(0.088, 0.235, 0.61), _tiaBlueMask);
-              totalEmissiveRadiance += _rimTint * _velvetFresnel * (0.022 + 0.072 * uShellHeight);`,
+              totalEmissiveRadiance += _rimTint * _velvetFresnel * (0.022 + 0.072 * uShellHeight) * (1.0 - _shellLiveBrow * 0.85);`,
             );
       };
 
       // Single shared shader program cache key across all 7 shells
-      shellMat.customProgramCacheKey = () => 'tia-soft-fur-shell-lambert-v10';
+      shellMat.customProgramCacheKey = () => 'tia-soft-fur-shell-lambert-v15';
       shellMat.needsUpdate = true;
       disposables.push(shellMat);
 
