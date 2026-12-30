@@ -64,8 +64,8 @@ export class StudioStage {
     pmremGenerator.dispose();
     this.disposables.push(this.envTexture);
 
-    // 1. Directional Sculpting Key Light (soft plush modeling without harsh contrast)
-    this.keyLight = new THREE.DirectionalLight(0xfffdf9, 1.48);
+    // 1. Directional Sculpting Key Light (soft plush modeling without harsh contrast or wash-out)
+    this.keyLight = new THREE.DirectionalLight(0xfffdf8, 1.50);
     this.keyLight.position.set(2.9, 4.6, 4.0);
     if (!isSoftwareGl) {
       this.keyLight.castShadow = true;
@@ -84,28 +84,28 @@ export class StudioStage {
     scene.add(this.keyLight);
 
     // 2. Soft Sky-Tinted Fill Light (buttery soft shadow wrap on plush body)
-    this.fillLight = new THREE.DirectionalLight(0xdcedff, 0.44);
+    this.fillLight = new THREE.DirectionalLight(0xe2efff, 0.48);
     this.fillLight.position.set(-3.4, 2.5, 3.2);
     scene.add(this.fillLight);
 
     // 3. Soft Hemisphere Wrap for pillowy plush contours
-    this.hemiLight = new THREE.HemisphereLight(0xf7fbff, 0x6c8ec0, 0.46);
+    this.hemiLight = new THREE.HemisphereLight(0xf8fbff, 0x7d9fca, 0.48);
     scene.add(this.hemiLight);
 
     // 4. Soft Back Rim Light for downy halo separation against pure white
-    this.rimLight = new THREE.DirectionalLight(0xd2e8ff, 0.85);
+    this.rimLight = new THREE.DirectionalLight(0xdbeeff, 0.86);
     this.rimLight.position.set(-0.3, 3.4, -3.6);
     scene.add(this.rimLight);
 
     // 5. Subtle Cursor-Reactive Highlight Light
-    this.cursorLight = new THREE.PointLight(0xe6f2ff, 0.24, 7.5, 2.0);
+    this.cursorLight = new THREE.PointLight(0xe8f3ff, 0.24, 7.5, 2.0);
     this.cursorLight.position.set(1.2, 1.6, 2.4);
     scene.add(this.cursorLight);
 
     // Invisible Shadow-Catcher Floor (casts crisp shadow onto pure white with zero seam or visible markers)
     const shadowFloorGeo = new THREE.PlaneGeometry(16, 16);
     const shadowFloorMat = new THREE.ShadowMaterial({
-      color: 0x162c4d,
+      color: 0x1a3150,
       opacity: 0.14,
     });
     const shadowFloor = new THREE.Mesh(shadowFloorGeo, shadowFloorMat);
@@ -120,7 +120,7 @@ export class StudioStage {
     this.contactShadowMat = new THREE.MeshBasicMaterial({
       map: shadowTex,
       transparent: true,
-      opacity: 0.94,
+      opacity: 0.92,
       depthWrite: false,
       polygonOffset: true,
       polygonOffsetFactor: -1,
@@ -154,8 +154,8 @@ export class StudioStage {
     excited: number,
   ): void {
     const safeDt = Math.min(dt, 0.05);
-    // Soft plush exposure keeps cornflower blue rich & velvety and dark eyes/nose smooth
-    renderer.toneMappingExposure = 0.92;
+    // Balanced exposure keeps sky-cornflower blue rich and warm ivory belly soft
+    renderer.toneMappingExposure = 0.94;
 
     const targetLightX = charX + cursorX * 2.1;
     const targetLightY = 1.35 + cursorY * 1.1;

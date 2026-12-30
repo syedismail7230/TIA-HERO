@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import type {
   EarMotionState,
   FaceExpressionState,
+  FurPhysicsState,
   InteractionMode,
   MovementMode,
 } from '../types/hero';
@@ -25,6 +26,7 @@ export interface RigUpdateOutput {
   holdingHand: 'left' | 'right';
   expression: FaceExpressionState;
   ears: EarMotionState;
+  furPhysics: FurPhysicsState;
 }
 
 // Pre-allocated math helpers (zero GC allocations inside render loop)
@@ -223,6 +225,29 @@ export class TiaRigController {
   private prevHeadCock = 0;
   private prevHeading = 0;
 
+  // Coupled second-order spring-damper physics for full-body plush fur (inertia, wind, puff & touch ripple)
+  private furSwayX = 0;
+  private furSwayXVel = 0;
+  private furSwayY = 0;
+  private furSwayYVel = 0;
+  private furSwayZ = 0;
+  private furSwayZVel = 0;
+  private furPuff = 0;
+  private furPuffVel = 0;
+  private furWind = 0;
+  private furAngYaw = 0;
+  private furAngYawVel = 0;
+  private furAngCock = 0;
+  private furAngCockVel = 0;
+  private furRippleAmp = 0;
+  private furRipplePhase = 0;
+  private furRippleSideX = 0;
+  private furRippleHeightY = 0.65;
+  private prevPosX = 0;
+  private prevPosZ = 0;
+  private prevLocalVelX = 0;
+  private prevLocalVelZ = 0;
+
   private readonly expressionOut: FaceExpressionState = {
     blink: 0,
     happySquint: 0,
@@ -242,6 +267,20 @@ export class TiaRigController {
     rightFlap: 0,
     rightTwist: 0,
     rightPitch: 0,
+  };
+
+  private readonly furPhysicsOut: FurPhysicsState = {
+    swayX: 0,
+    swayY: 0,
+    swayZ: 0,
+    angYawVel: 0,
+    angCockVel: 0,
+    puff: 0,
+    wind: 0,
+    rippleAmp: 0,
+    ripplePhase: 0,
+    rippleSideX: 0,
+    rippleHeightY: 0.65,
   };
 
   public hasSkeleton = false;
@@ -396,6 +435,12 @@ export class TiaRigController {
       this.earLFlapVel += 1.6 * mag;
       this.earLTwistVel += 1.2 * mag;
     }
+    // Live fur physics ripple through the touched ear fluff
+    this.furRippleSideX = dir * 0.36;
+    this.furRippleHeightY = 0.80;
+    this.furRippleAmp = Math.max(this.furRippleAmp, 0.92 * mag);
+    this.furSwayXVel -= dir * 2.4 * mag;
+    this.furPuffVel += 1.4 * mag;
     if (!gentle) {
       this.bounceVel = Math.max(this.bounceVel, 0.95);
     }
@@ -418,6 +463,12 @@ export class TiaRigController {
     this.earRTwistVel += 3.2;
     this.earLPitchVel -= 2.4;
     this.earRPitchVel -= 2.4;
+    // Startled radial fur fluff puff-out + face ripple!
+    this.furPuffVel += 4.8;
+    this.furSwayZVel -= 3.0;
+    this.furRippleSideX = 0;
+    this.furRippleHeightY = 0.64;
+    this.furRippleAmp = 1.0;
     this.roamPauseTimer = Math.max(this.roamPauseTimer, 1.15);
   }
 
@@ -428,6 +479,12 @@ export class TiaRigController {
     this.earRFlapVel -= 2.4 * strength;
     this.earLTwistVel -= 1.6 * strength;
     this.earRTwistVel -= 1.6 * strength;
+    // Gentle plush compression & warm ripple on crown/cheek fur
+    this.furPuffVel -= 2.8 * strength;
+    this.furSwayYVel -= 1.8 * strength;
+    this.furRippleSideX = 0;
+    this.furRippleHeightY = 0.88;
+    this.furRippleAmp = Math.max(this.furRippleAmp, 0.72 * strength);
     this.roamPauseTimer = Math.max(this.roamPauseTimer, 1.2);
   }
 
@@ -441,6 +498,11 @@ export class TiaRigController {
     this.earRFlapVel -= 3.6;
     this.earLTwistVel += 2.6;
     this.earRTwistVel -= 2.2;
+    // Playful giggle ripple across his soft ivory belly fluff!
+    this.furPuffVel += 2.8;
+    this.furRippleSideX = 0;
+    this.furRippleHeightY = 0.30;
+    this.furRippleAmp = 1.0;
     this.roamPauseTimer = Math.max(this.roamPauseTimer, 1.25);
   }
 
@@ -600,6 +662,25 @@ export class TiaRigController {
     this.prevLookYaw = 0;
     this.prevHeadCock = 0;
     this.prevHeading = 0;
+    this.furSwayX = 0;
+    this.furSwayXVel = 0;
+    this.furSwayY = 0;
+    this.furSwayYVel = 0;
+    this.furSwayZ = 0;
+    this.furSwayZVel = 0;
+    this.furPuff = 0;
+    this.furPuffVel = 0;
+    this.furWind = 0;
+    this.furAngYaw = 0;
+    this.furAngYawVel = 0;
+    this.furAngCock = 0;
+    this.furAngCockVel = 0;
+    this.furRippleAmp = 0;
+    this.furRipplePhase = 0;
+    this.prevPosX = 0;
+    this.prevPosZ = 0;
+    this.prevLocalVelX = 0;
+    this.prevLocalVelZ = 0;
     this.targetX = 0;
     this.targetZ = 0;
     this.hasUserWaypoint = false;
@@ -1772,6 +1853,78 @@ export class TiaRigController {
     this.earsOut.rightTwist = this.earRTwist;
     this.earsOut.rightPitch = this.earRPitch;
 
+    // 9. Real-Time Full-Body Plush Fur Physics (linear inertia, wind drag, hop puff, angular whip & touch ripples)
+    const worldVelX = THREE.MathUtils.clamp((this.posX - this.prevPosX) * invDt, -4.5, 4.5);
+    const worldVelZ = THREE.MathUtils.clamp((this.posZ - this.prevPosZ) * invDt, -4.5, 4.5);
+    this.prevPosX = this.posX;
+    this.prevPosZ = this.posZ;
+
+    // Rotate world velocity into character-local frame (+X character-left, +Z forward)
+    const localVelX = worldVelX * cosH - worldVelZ * sinH;
+    const localVelZ = worldVelX * sinH + worldVelZ * cosH;
+    const localAccX = THREE.MathUtils.clamp((localVelX - this.prevLocalVelX) * invDt, -26, 26);
+    const localAccZ = THREE.MathUtils.clamp((localVelZ - this.prevLocalVelZ) * invDt, -26, 26);
+    this.prevLocalVelX = localVelX;
+    this.prevLocalVelZ = localVelZ;
+
+    // Soft hair trail opposite movement velocity + snappy overshoot from acceleration
+    const targetFurX = THREE.MathUtils.clamp(-localVelX * 0.28 * motionScale, -0.85, 0.85);
+    const targetFurY = THREE.MathUtils.clamp(-liftVelY * 0.24 * motionScale - this.headPatEnergy * 0.22, -0.85, 0.65);
+    const targetFurZ = THREE.MathUtils.clamp(-localVelZ * 0.28 * motionScale, -0.85, 0.85);
+    const targetPuff = THREE.MathUtils.clamp(
+      (this.noseBoopEnergy * 0.55 +
+        this.airHopBlend * 0.26 +
+        this.excitedEnergy * 0.22 -
+        this.headPatEnergy * 0.42) *
+        motionScale,
+      -0.65,
+      0.85,
+    );
+    const targetWind = THREE.MathUtils.clamp((Math.hypot(localVelX, localVelZ) / 2.2) * motionScale, 0, 1);
+
+    // Second-order damped spring dynamics (soft silky hair settles gracefully without jitter!)
+    const kFur = 112;
+    const dFur = 10.2;
+    this.furSwayXVel += ((targetFurX - this.furSwayX) * kFur - this.furSwayXVel * dFur - localAccX * 0.16 * motionScale) * safeDt;
+    this.furSwayX = THREE.MathUtils.clamp(this.furSwayX + this.furSwayXVel * safeDt, -1.0, 1.0);
+
+    this.furSwayYVel += ((targetFurY - this.furSwayY) * kFur - this.furSwayYVel * dFur - liftAccY * 0.16 * motionScale) * safeDt;
+    this.furSwayY = THREE.MathUtils.clamp(this.furSwayY + this.furSwayYVel * safeDt, -1.0, 1.0);
+
+    this.furSwayZVel += ((targetFurZ - this.furSwayZ) * kFur - this.furSwayZVel * dFur - localAccZ * 0.16 * motionScale) * safeDt;
+    this.furSwayZ = THREE.MathUtils.clamp(this.furSwayZ + this.furSwayZVel * safeDt, -1.0, 1.0);
+
+    this.furPuffVel += ((targetPuff - this.furPuff) * 96 - this.furPuffVel * 9.6) * safeDt;
+    this.furPuff = THREE.MathUtils.clamp(this.furPuff + this.furPuffVel * safeDt, -0.85, 1.0);
+
+    this.furAngYawVel += ((THREE.MathUtils.clamp(-headYawVel * 0.22 * motionScale, -0.9, 0.9) - this.furAngYaw) * 105 - this.furAngYawVel * 10.8) * safeDt;
+    this.furAngYaw = THREE.MathUtils.clamp(this.furAngYaw + this.furAngYawVel * safeDt, -1.0, 1.0);
+
+    this.furAngCockVel += ((THREE.MathUtils.clamp(-headCockVel * 0.24 * motionScale, -0.9, 0.9) - this.furAngCock) * 105 - this.furAngCockVel * 10.8) * safeDt;
+    this.furAngCock = THREE.MathUtils.clamp(this.furAngCock + this.furAngCockVel * safeDt, -1.0, 1.0);
+
+    this.furWind = THREE.MathUtils.damp(this.furWind, targetWind, 6.5, safeDt);
+
+    // Localized touch/petting/tickle wave ripple decaying smoothly over time
+    if (this.furRippleAmp > 0.004) {
+      this.furRipplePhase += safeDt * 18.0;
+      this.furRippleAmp = THREE.MathUtils.damp(this.furRippleAmp, 0, 2.8, safeDt);
+    } else {
+      this.furRippleAmp = 0;
+    }
+
+    this.furPhysicsOut.swayX = this.furSwayX;
+    this.furPhysicsOut.swayY = this.furSwayY;
+    this.furPhysicsOut.swayZ = this.furSwayZ;
+    this.furPhysicsOut.angYawVel = this.furAngYaw;
+    this.furPhysicsOut.angCockVel = this.furAngCock;
+    this.furPhysicsOut.puff = this.furPuff;
+    this.furPhysicsOut.wind = this.furWind;
+    this.furPhysicsOut.rippleAmp = this.furRippleAmp * motionScale;
+    this.furPhysicsOut.ripplePhase = this.furRipplePhase;
+    this.furPhysicsOut.rippleSideX = this.furRippleSideX;
+    this.furPhysicsOut.rippleHeightY = this.furRippleHeightY;
+
     return {
       excited: Math.max(this.excitedEnergy, topRightJoy * 0.65, holdAny * 0.55),
       hoverBlend: this.hoverBlend,
@@ -1784,6 +1937,7 @@ export class TiaRigController {
       holdingHand: this.holdingHand,
       expression: this.expressionOut,
       ears: this.earsOut,
+      furPhysics: this.furPhysicsOut,
     };
   }
 }

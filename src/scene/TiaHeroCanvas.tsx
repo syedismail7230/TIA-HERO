@@ -768,7 +768,7 @@ export function TiaHeroCanvas({
         charPosRef.current.x = charX;
         charPosRef.current.z = charZ;
 
-        furHandle?.update(elapsed, rigState.expression, rigState.ears);
+        furHandle?.update(elapsed, rigState.expression, rigState.ears, rigState.furPhysics);
 
         if (revealProgress < 1) {
           const ease = 1 - Math.pow(1 - revealProgress, 3);

@@ -1,8 +1,8 @@
 import * as THREE from 'three';
-import type { EarMotionState, FaceExpressionState } from '../types/hero';
+import type { EarMotionState, FaceExpressionState, FurPhysicsState } from '../types/hero';
 
 /**
- * Generates a seamless 512x512 ultra-soft plush fur DataTexture:
+ * Generates a seamless 256x256 ultra-soft plush fur DataTexture:
  * - R: soft Gaussian downy hair strand field (0..1) for smooth feathered velvet blending
  * - G: subtle silky tonal shimmer across fine hair wisps (0..1)
  * - B: micro-fluff variation (0..1)
@@ -27,16 +27,16 @@ function createSoftFurTexture(size = 256): THREE.DataTexture {
     curlField[i] = rand();
   }
 
-  // Stamp dense, ultra-fine, silky soft Gaussian fur fibers (fast ~8ms startup!)
-  const strandCount = 11500;
+  // Dense, silky, smoothly tapered teardrop plush fibers (crisp layered tips, zero moire/stripes!)
+  const strandCount = 15500;
   for (let s = 0; s < strandCount; s++) {
     const cx = rand() * size;
     const cy = rand() * size;
-    const isSoftClump = s < 2200;
-    const rx = isSoftClump ? 1.55 + rand() * 1.15 : 0.85 + rand() * 0.75;
-    const ry = rx * (1.45 + rand() * 0.85);
-    const peak = isSoftClump ? 0.55 + rand() * 0.42 : 0.48 + rand() * 0.52;
-    const strandTone = 0.36 + rand() * 0.48;
+    const isSoftClump = s < 2600;
+    const rx = isSoftClump ? 1.4 + rand() * 0.8 : 0.95 + rand() * 0.7;
+    const ry = rx * (2.4 + rand() * 1.2);
+    const peak = isSoftClump ? 0.56 + rand() * 0.42 : 0.50 + rand() * 0.50;
+    const strandTone = 0.30 + rand() * 0.56;
     const strandCurl = rand();
 
     const minX = Math.floor(cx - rx - 1);
@@ -50,15 +50,23 @@ function createSoftFurTexture(size = 256): THREE.DataTexture {
       const dy2 = dy * dy;
       if (dy2 >= 1.0) continue;
 
+      // Gentle teardrop tip taper (0 at root/bottom, 1 at fine wispy tip)
+      const t = (dy + 1.0) * 0.5;
+      const taperWidth = Math.max(0.28, 1.0 - t * 0.45);
+      const effRx = rx * taperWidth;
+
       for (let x = minX; x <= maxX; x++) {
         const wx = ((x % size) + size) % size;
-        const dx = (x - cx) / rx;
+        const dx = (x - cx) / effRx;
         const d2 = dx * dx + dy2;
         if (d2 >= 1.0) continue;
 
-        // Silky smooth bell-curve fiber profile for downy softness
-        const falloff = (1.0 - d2) * (1.0 - d2);
-        const h = peak * (0.28 + 0.72 * falloff);
+        // Smooth bell-curve cross-section with a soft tapered crest toward the tip
+        const cross = (1.0 - dx * dx);
+        const lenFalloff = 1.0 - dy2;
+        const bell = cross * cross * lenFalloff;
+        const tipLift = 0.24 + 0.76 * bell * (1.08 - t * 0.20);
+        const h = peak * tipLift;
         const idx = wy * size + wx;
         if (h > heightField[idx]) {
           heightField[idx] = h;
@@ -88,10 +96,10 @@ function createSoftFurTexture(size = 256): THREE.DataTexture {
 }
 
 /**
- * Rich, darker plush linear-space color grading:
- * - Deep velvety royal-cobalt blue fur (darker, richer plush tone)
- * - Soft warm-ivory plush chest, cheeks & inner ears
- * - Silky-smooth deep charcoal nose and crisp dark eyebrows/claws
+ * Balanced reference-matched linear-space color grading:
+ * - Soft, rich sky-cornflower blue fur (neither dark indigo nor washed-out pastel)
+ * - Clean warm snow-ivory plush belly, chest, muzzle & inner ears
+ * - Smooth satin charcoal nose and crisp dark eyebrows/claws
  */
 const REFERENCE_COLOR_GRADE_GLSL = /* glsl */ `
 vec3 tiaGradeReferenceColor(vec3 linRgb, out float outFurColorMask, out float outBlueMask, out float outDarkFeature) {
@@ -99,35 +107,35 @@ vec3 tiaGradeReferenceColor(vec3 linRgb, out float outFurColorMask, out float ou
   float minC = min(linRgb.r, min(linRgb.g, linRgb.b));
   float sat = (maxC - minC) / (maxC + 0.001);
 
-  // Dark features: smooth charcoal nose, eyebrows & claws
+  // Dark features: smooth satin charcoal nose, eyebrows & claws
   outDarkFeature = 1.0 - smoothstep(0.03, 0.145, maxC);
 
-  // Blue fur vs soft neutral-ivory belly/muzzle/inner-ears
-  float blueExcess = linRgb.b - max(linRgb.r, linRgb.g * 0.9);
+  // Sky-cornflower blue fur vs warm snow-ivory belly/muzzle/inner-ears
+  float blueExcess = linRgb.b - max(linRgb.r, linRgb.g * 0.90);
   outBlueMask = smoothstep(0.012, 0.085, blueExcess) * smoothstep(0.03, 0.11, maxC);
   float creamMask = (1.0 - outBlueMask) * smoothstep(0.16, 0.38, maxC) * (1.0 - smoothstep(0.26, 0.52, sat));
 
-  outFurColorMask = clamp(outBlueMask + creamMask * 0.92, 0.0, 1.0) * (1.0 - outDarkFeature);
+  outFurColorMask = clamp(outBlueMask + creamMask * 0.94, 0.0, 1.0) * (1.0 - outDarkFeature);
 
-  // Balanced rich medium cornflower-cobalt plush blue (slightly lighter than deep royal)
+  // Rich sky-cornflower blue ramp with deeper shadow crevices matching reference koala
   float luma = dot(linRgb, vec3(0.2126, 0.7152, 0.0722));
-  float blueTone = clamp(pow(max(luma, 0.001), 0.94) * 1.30, 0.0, 1.0);
-  vec3 refDeepBlue = vec3(0.012, 0.048, 0.205);
-  vec3 refMidBlue  = vec3(0.036, 0.132, 0.435);
-  vec3 refLitBlue  = vec3(0.078, 0.232, 0.605);
-  vec3 refBlue = mix(refDeepBlue, refMidBlue, smoothstep(0.0, 0.55, blueTone));
-  refBlue = mix(refBlue, refLitBlue, smoothstep(0.45, 1.0, blueTone));
+  float blueTone = clamp(pow(max(luma, 0.001), 0.88) * 1.22, 0.0, 1.0);
+  vec3 refDeepBlue = vec3(0.018, 0.062, 0.215);
+  vec3 refMidBlue  = vec3(0.056, 0.165, 0.445);
+  vec3 refLitBlue  = vec3(0.128, 0.285, 0.595);
+  vec3 refBlue = mix(refDeepBlue, refMidBlue, smoothstep(0.0, 0.54, blueTone));
+  refBlue = mix(refBlue, refLitBlue, smoothstep(0.46, 1.0, blueTone));
 
-  vec3 deepenedOrig = pow(max(linRgb, vec3(0.0001)), vec3(1.34)) * vec3(0.62, 0.76, 0.96);
-  vec3 gradedBlue = mix(deepenedOrig, refBlue, 0.72);
+  vec3 softOrig = pow(max(linRgb, vec3(0.0001)), vec3(1.18)) * vec3(0.80, 0.88, 0.97);
+  vec3 gradedBlue = mix(softOrig, refBlue, 0.62);
   float gbLuma = dot(gradedBlue, vec3(0.2126, 0.7152, 0.0722));
-  gradedBlue = mix(vec3(gbLuma), gradedBlue, 1.16);
+  gradedBlue = mix(vec3(gbLuma), gradedBlue, 1.05);
 
-  // Soft plush ivory-cream belly & muzzle
-  vec3 gradedCream = pow(max(linRgb, vec3(0.0001)), vec3(1.12)) * vec3(0.87, 0.88, 0.90);
+  // Soft warm off-white belly & muzzle with gentle tuft depth instead of flat bright white
+  vec3 gradedCream = pow(max(linRgb, vec3(0.0001)), vec3(1.08)) * vec3(0.88, 0.86, 0.84);
 
-  // Smooth deep charcoal nose & dark brows/claws
-  vec3 gradedDark = pow(max(linRgb, vec3(0.0001)), vec3(1.55)) * 0.38;
+  // Soft matte-satin charcoal nose & claws
+  vec3 gradedDark = pow(max(linRgb, vec3(0.0001)), vec3(1.36)) * 0.56;
 
   vec3 res = mix(linRgb, gradedBlue, outBlueMask);
   res = mix(res, gradedCream, creamMask);
@@ -139,7 +147,7 @@ vec3 tiaGradeReferenceColor(vec3 linRgb, out float outFurColorMask, out float ou
 /**
  * Shared bind-space anatomical mask:
  * - Returns silky-smooth 0% fur over eyes, eyelids, nose, and smile mouth
- * - Keeps body fur downy & cushion-soft with extra feathery ear & crown halos
+ * - Keeps body fur downy & cushion-soft with neat feathery ear & crown halos
  */
 const ANATOMICAL_FUR_MASK_GLSL = /* glsl */ `
 float tiaComputeSmoothFaceMask(vec3 bindPos) {
@@ -163,7 +171,7 @@ float tiaComputeSmoothFaceMask(vec3 bindPos) {
 float tiaComputeFurLengthScale(vec3 bindPos) {
   float ax = abs(bindPos.x);
 
-  // Feathery soft ear fluff halo
+  // Soft feathery ear fluff halo (clean & rounded, never bloated)
   float earBoost = smoothstep(0.19, 0.30, ax) * smoothstep(0.54, 0.68, bindPos.y);
 
   // Soft fluffy crown tuft
@@ -187,7 +195,7 @@ float tiaComputeFurLengthScale(vec3 bindPos) {
   float browNeat = (1.0 - smoothstep(0.55, 1.10, length(browNeatDelta))) * 0.34;
 
   float faceProtect = clamp(tiaComputeSmoothFaceMask(bindPos) + clawClear * 0.72, 0.0, 1.0);
-  float baseLen = (0.88 + earBoost * 0.54 + crownBoost * 0.34 + chestBoost * 0.16) * (1.0 - browNeat);
+  float baseLen = (0.88 + earBoost * 0.54 + crownBoost * 0.38 + chestBoost * 0.22) * (1.0 - browNeat);
   return baseLen * (1.0 - faceProtect);
 }
 `;
@@ -365,9 +373,9 @@ vec3 tiaRefineSmoothFace(
   float ax = abs(x);
   vec3 col = linCol;
 
-  // Linear-space graded plush tones for invisible seamless cleanup around animated features
-  vec3 creamLin = vec3(0.71, 0.73, 0.76);
-  vec3 blueBridgeLin = vec3(0.038, 0.138, 0.445);
+  // Linear-space graded plush tones synced to richer sky-cornflower blue & soft ivory
+  vec3 creamLin = vec3(0.70, 0.68, 0.66);
+  vec3 blueBridgeLin = vec3(0.056, 0.165, 0.445);
 
   // Precompute eye oval coordinates
   float ex = ax - 0.133;
@@ -421,8 +429,8 @@ vec3 tiaRefineSmoothFace(
     // Closed eyelid plush blue fur fill (visible during blinks & happy eye-squints!)
     float closedUpper = outerEyeMask * smoothstep(-0.002, 0.0025, ery - upperLidY);
     float closedLower = outerEyeMask * (1.0 - smoothstep(-0.0025, 0.002, ery - lowerLidY));
-    vec3 upperLidCol = mix(vec3(0.062, 0.215, 0.585), vec3(0.032, 0.128, 0.425), smoothstep(0.045, -0.020, ery));
-    vec3 lowerLidCol = mix(vec3(0.042, 0.160, 0.495), vec3(0.064, 0.218, 0.590), smoothstep(-0.048, -0.005, ery));
+    vec3 upperLidCol = mix(vec3(0.104, 0.246, 0.548), vec3(0.054, 0.158, 0.425), smoothstep(0.045, -0.020, ery));
+    vec3 lowerLidCol = mix(vec3(0.072, 0.188, 0.468), vec3(0.108, 0.250, 0.550), smoothstep(-0.048, -0.005, ery));
     col = mix(col, upperLidCol, closedUpper * smoothstep(0.02, 0.14, uBlink));
     col = mix(col, lowerLidCol, closedLower * smoothstep(0.02, 0.14, max(uBlink, uHappySquint)));
 
@@ -490,8 +498,8 @@ vec3 tiaRefineSmoothFace(
     float noseMask = (1.0 - smoothstep(0.968, 1.015, noseSdf)) * frontMask;
     float domeHL = exp(-((ax / 0.030) * (ax / 0.030) + ((ny - 0.022) / 0.025) * ((ny - 0.022) / 0.025)));
     float domeEdge = smoothstep(0.30, 1.0, noseSdf);
-    vec3 noseCol = mix(vec3(0.015, 0.017, 0.024), vec3(0.005, 0.006, 0.009), domeEdge);
-    noseCol += vec3(0.022, 0.025, 0.033) * domeHL;
+    vec3 noseCol = mix(vec3(0.015, 0.017, 0.022), vec3(0.005, 0.006, 0.009), domeEdge);
+    noseCol += vec3(0.018, 0.020, 0.026) * domeHL;
 
     vec2 nostRel = vec2((ax - 0.021) / 0.011, (ny + 0.036 - (ax - 0.021) * 0.25) / 0.0075);
     float nostril = 1.0 - smoothstep(0.50, 1.05, length(nostRel));
@@ -572,17 +580,22 @@ vec3 tiaRefineSmoothFace(
 `;
 
 export interface FurSystemHandle {
-  update: (elapsed: number, expression?: FaceExpressionState, ears?: EarMotionState) => void;
+  update: (
+    elapsed: number,
+    expression?: FaceExpressionState,
+    ears?: EarMotionState,
+    furPhysics?: FurPhysicsState,
+  ) => void;
   dispose: () => void;
 }
 
-const FUR_SHELL_COUNT = 7;
-const BASE_FUR_LENGTH = 0.019;
+const FUR_SHELL_COUNT = 12;
+const BASE_FUR_LENGTH = 0.022;
 
 /**
  * Upgrades the loaded Meshy koala SkinnedMesh with:
  * 1. Real-time animated facial expressions (brows, blinking, gaze-tracking glossy eyes, smooth nose & smile)
- * 2. 7 fast, lightweight feathered alpha-blended skinned fur shells for an ultra-soft, high-FPS plush finish
+ * 2. 12 cohesive feathered skinned fur shells with real-time GPU fur physics (inertia, whip, puff, wind, ripples)
  */
 export function attachPlushFurSystem(
   model: THREE.Object3D,
@@ -604,6 +617,16 @@ export function attachPlushFurSystem(
     uBlush: { value: 0 },
     uEarLeft: { value: new THREE.Vector3(0, 0, 0) },
     uEarRight: { value: new THREE.Vector3(0, 0, 0) },
+  };
+
+  // Shared live GPU fur-physics uniforms updated every frame with zero GC allocations
+  const furPhysicsUniforms = {
+    uFurSway: { value: new THREE.Vector3(0, 0, 0) },
+    uFurAngular: { value: new THREE.Vector2(0, 0) },
+    uFurPuff: { value: 0 },
+    uFurWind: { value: 0 },
+    uFurRipple: { value: new THREE.Vector2(0, 0) },
+    uFurRippleOrigin: { value: new THREE.Vector2(0, 0.65) },
   };
 
   const maxAnisotropy = Math.min(4, renderer.capabilities.getMaxAnisotropy());
@@ -639,20 +662,20 @@ export function attachPlushFurSystem(
       origMat.roughnessMap.anisotropy = maxAnisotropy;
     }
 
-    // 1. Base Mesh: rich medium cornflower-cobalt velvet body + analytical smooth round eyes, nose & smile
+    // 1. Base Mesh: balanced soft sky-cornflower velvet body + warm snow-ivory belly + analytical smooth face
     const basePhysicalMat = new THREE.MeshPhysicalMaterial({
       map: origMat.map,
       normalMap: origMat.normalMap,
       // Keep normal map super gentle on the body so he feels soft & smooth, never bumpy/crunchy
-      normalScale: new THREE.Vector2(0.32, 0.32),
+      normalScale: new THREE.Vector2(0.30, 0.30),
       roughnessMap: origMat.roughnessMap,
       metalnessMap: origMat.metalnessMap,
       roughness: 0.94,
       metalness: 0.0,
-      envMapIntensity: 0.36,
-      sheen: 0.56,
-      sheenRoughness: 0.73,
-      sheenColor: new THREE.Color(0x5b92e0),
+      envMapIntensity: 0.35,
+      sheen: 0.58,
+      sheenRoughness: 0.72,
+      sheenColor: new THREE.Color(0x6fa2e2),
       clearcoat: 0.0,
       side: THREE.FrontSide,
     });
@@ -707,7 +730,7 @@ export function attachPlushFurSystem(
             float _smoothFaceZone = tiaComputeSmoothFaceMask(vBaseBindPos);
             diffuseColor.rgb = tiaGradeReferenceColor(diffuseColor.rgb, _tiaFurMask, _tiaBlueMask, _tiaDarkFeature);
             // Soft pillowy undercoat shading (gentle depth, zero harsh crunch)
-            diffuseColor.rgb *= mix(1.0, 0.88, _tiaFurMask * (1.0 - _smoothFaceZone * 0.75));
+            diffuseColor.rgb *= mix(1.0, 0.91, _tiaFurMask * (1.0 - _smoothFaceZone * 0.75));
             // Analytical round, baby-smooth eyes, nose, smile & plush charcoal brows
             float _sdfEyeGlass = 0.0;
             float _sdfNoseSatin = 0.0;
@@ -727,12 +750,12 @@ export function attachPlushFurSystem(
           .replace(
             '#include <roughnessmap_fragment>',
             `#include <roughnessmap_fragment>
-            // Calibrated smooth surfaces: glossy glass eyes (0.06), satin nose (0.28), smooth smile (0.42), plush charcoal brows (0.90), velvet fur (0.92)
+            // Calibrated smooth surfaces: glossy glass eyes (0.06), satin charcoal nose (0.36), smooth smile (0.42), plush charcoal brows (0.90), velvet fur (0.92)
             float _baseRough = mix(0.92, 0.42, _tiaDarkFeature * (1.0 - _sdfBrowErase));
             _baseRough = mix(_baseRough, 0.92, _sdfBrowErase);
             _baseRough = mix(_baseRough, 0.42, _sdfSmileSmooth);
             _baseRough = mix(_baseRough, 0.90, _sdfBrowMask);
-            _baseRough = mix(_baseRough, 0.28, _sdfNoseSatin);
+            _baseRough = mix(_baseRough, 0.36, _sdfNoseSatin);
             roughnessFactor = mix(_baseRough, 0.06, _sdfEyeGlass);`,
           )
           .replace(
@@ -763,7 +786,7 @@ export function attachPlushFurSystem(
             totalEmissiveRadiance += vec3(0.38, 0.40, 0.44) * _sdfCatchlight;`,
           );
     };
-    basePhysicalMat.customProgramCacheKey = () => 'tia-soft-base-expr-v15';
+    basePhysicalMat.customProgramCacheKey = () => 'tia-soft-base-expr-v18';
     basePhysicalMat.needsUpdate = true;
     baseMesh.material = basePhysicalMat;
     disposables.push(basePhysicalMat);
@@ -774,7 +797,7 @@ export function attachPlushFurSystem(
       disposables.push(baseMesh.geometry);
     }
 
-    // 2. Build 7 lightweight Lambert alpha-feathered skinned fur shells (skips heavy GGX/IBL/shadow taps for silky 60fps!)
+    // 2. Build 12 lightweight Lambert alpha-feathered skinned fur shells (single shared shader program!)
     const parent = baseMesh.parent;
     if (!parent) continue;
 
@@ -801,12 +824,24 @@ export function attachPlushFurSystem(
         shader.uniforms.uEarRight = exprUniforms.uEarRight;
         shader.uniforms.uBrowRaise = exprUniforms.uBrowRaise;
         shader.uniforms.uBrowTilt = exprUniforms.uBrowTilt;
+        shader.uniforms.uFurSway = furPhysicsUniforms.uFurSway;
+        shader.uniforms.uFurAngular = furPhysicsUniforms.uFurAngular;
+        shader.uniforms.uFurPuff = furPhysicsUniforms.uFurPuff;
+        shader.uniforms.uFurWind = furPhysicsUniforms.uFurWind;
+        shader.uniforms.uFurRipple = furPhysicsUniforms.uFurRipple;
+        shader.uniforms.uFurRippleOrigin = furPhysicsUniforms.uFurRippleOrigin;
 
         shader.vertexShader =
           `
           uniform float uShellHeight;
           uniform float uFurLength;
           uniform float uTime;
+          uniform vec3 uFurSway;
+          uniform vec2 uFurAngular;
+          uniform float uFurPuff;
+          uniform float uFurWind;
+          uniform vec2 uFurRipple;
+          uniform vec2 uFurRippleOrigin;
           varying vec3 vBindPos;
           varying vec3 vBindNormal;
           varying float vFurLenScale;
@@ -826,9 +861,48 @@ export function attachPlushFurSystem(
               vBindNormal = normalize(normal);
               vFurLenScale = tiaComputeFurLengthScale(position);
               float _shellLen = uShellHeight * uFurLength * vFurLenScale;
-              vec3 _combDroop = vec3(0.0, -0.24 * uShellHeight * uShellHeight * _shellLen, 0.0);
-              float _breeze = sin(uTime * 2.4 + position.x * 8.0 + position.y * 6.0) * 0.001 * uShellHeight * uShellHeight;
-              transformed += vBindNormal * _shellLen + _combDroop + vec3(_breeze, 0.0, _breeze * 0.5);
+              // Quadratic weight keeps roots 100% locked to the skin while tips sway & ripple naturally
+              float _bendW = uShellHeight * uShellHeight;
+              vec3 _combDroop = vec3(0.0, -0.22 * _bendW * _shellLen, 0.0);
+
+              // Inertial lag from locomotion, hops, grabs & bounces
+              vec3 _inertia = uFurSway * (_shellLen * 1.65 * _bendW);
+
+              // Radial fluff puff (boop/hop apex) or gentle compression (head pat)
+              vec3 _puffOffset = vBindNormal * (uFurPuff * 0.0075 * uShellHeight * vFurLenScale);
+
+              // Angular whip on head yaw & cock speed (whips ear, cheek & crown fur outward)
+              float _headMask = smoothstep(0.45, 0.72, position.y);
+              float _earSideMask = smoothstep(0.16, 0.34, abs(position.x)) * _headMask;
+              float _sideSign = position.x >= 0.0 ? 1.0 : -1.0;
+              float _angYawWhip = -uFurAngular.x * (0.0085 * _headMask + 0.0065 * _earSideMask) * (0.6 + 0.6 * abs(position.z));
+              float _angCockWhip = (uFurAngular.y * _sideSign * 0.0075 * _earSideMask) - uFurAngular.y * 0.003 * _headMask;
+              vec3 _angularWhip = vec3(_angYawWhip, _angCockWhip, -abs(uFurAngular.x) * 0.0018 * _earSideMask) * _bendW * vFurLenScale;
+
+              // Dynamic gentle breeze + running wind flutter
+              float _windScale = (0.35 + uFurWind * 1.85) * _bendW * vFurLenScale;
+              float _flutterX = sin(uTime * 3.1 + position.y * 9.5 + position.z * 7.0) * 0.0012
+                + sin(uTime * 7.4 + position.x * 16.0 + position.y * 12.0) * 0.0005 * uFurWind;
+              float _flutterY = cos(uTime * 2.6 + position.x * 8.5 + position.z * 6.0) * 0.0007;
+              vec3 _windOffset = vec3(_flutterX, _flutterY, _flutterX * 0.45) * _windScale;
+
+              // Localized touch/petting ripple wave radiating smoothly from touch point
+              vec2 _ripDelta = position.xy - uFurRippleOrigin;
+              float _ripDist = length(_ripDelta);
+              vec2 _ripDir = _ripDelta / max(_ripDist, 0.001);
+              float _ripWave = uFurRipple.x * sin(_ripDist * 26.0 - uFurRipple.y) * exp(-_ripDist * 3.8);
+              vec3 _rippleOffset =
+                vBindNormal * (_ripWave * _shellLen * 0.95) +
+                vec3(_ripDir * (_ripWave * _shellLen * 0.45), 0.0);
+
+              transformed +=
+                vBindNormal * _shellLen +
+                _combDroop +
+                _inertia +
+                _puffOffset +
+                _angularWhip +
+                _windOffset +
+                _rippleOffset;
               transformed = tiaDeformEarPos(transformed, position);`,
             );
 
@@ -836,6 +910,7 @@ export function attachPlushFurSystem(
           `
           uniform float uShellHeight;
           uniform sampler2D uFurTex;
+          uniform vec3 uFurSway;
           varying vec3 vBindPos;
           varying vec3 vBindNormal;
           varying float vFurLenScale;
@@ -846,7 +921,9 @@ export function attachPlushFurSystem(
             vec3 w = abs(n);
             w = w * w * w;
             w /= (w.x + w.y + w.z + 0.0001);
-            vec3 sp = p * 8.2 + vec3(0.0, h * 0.12, 0.0);
+            // Tiny cohesive offset + subtle sway keeps shells locked directly over root hairs (zero confetti slices!)
+            vec2 swayUV = clamp(uFurSway.xy * 0.009, vec2(-0.012), vec2(0.012)) * h;
+            vec3 sp = p * 8.6 + vec3(swayUV.x, h * 0.022 + swayUV.y, 0.0);
             vec3 tx = texture2D(uFurTex, sp.zy).rgb;
             vec3 ty = texture2D(uFurTex, sp.xz).rgb;
             vec3 tz = texture2D(uFurTex, sp.xy).rgb;
@@ -876,37 +953,37 @@ export function attachPlushFurSystem(
               float _strandHeight = _furSample.r * _regionAllowed;
               float _strandTone = _furSample.g;
 
-              // Ultra-soft feathered alpha taper calibrated for 7 shells (same plush volume at ~2x GPU speed!)
-              float _cutoff = mix(0.10, 0.68, pow(uShellHeight, 0.85));
-              float _softFiber = smoothstep(_cutoff - 0.16, _cutoff + 0.20, _strandHeight);
-              float _tipFade = pow(1.0 - uShellHeight * 0.82, 0.78);
-              float _finalAlpha = _softFiber * _tipFade * _regionAllowed * 0.80;
+              // Sleek tapered wispy alpha profile calibrated for 12 cohesive layered shells
+              float _cutoff = mix(0.08, 0.80, pow(uShellHeight, 0.80));
+              float _softFiber = smoothstep(_cutoff - 0.11, _cutoff + 0.13, _strandHeight);
+              float _tipFade = pow(1.0 - uShellHeight * 0.78, 0.74);
+              float _finalAlpha = _softFiber * _tipFade * _regionAllowed * 0.82;
               if (_finalAlpha < 0.015) discard;
 
               diffuseColor.a = _finalAlpha;
 
-              // Rich velvety root-to-tip depth with medium cornflower-cobalt tips
-              float _ao = mix(0.76, 1.06, pow(uShellHeight, 0.72));
-              float _tuftShade = mix(0.95, 1.05, _strandTone);
-              vec3 _tipTint = mix(vec3(0.88, 0.90, 0.93), vec3(0.105, 0.275, 0.665), _tiaBlueMask);
+              // Deeper root-to-tip AO creates layered 3D tuft depth matching reference koala fur
+              float _ao = mix(0.56, 1.08, pow(uShellHeight, 0.72));
+              float _tuftShade = mix(0.90, 1.10, _strandTone);
+              vec3 _tipTint = mix(vec3(0.92, 0.90, 0.87), vec3(0.20, 0.39, 0.73), _tiaBlueMask);
               diffuseColor.rgb = diffuseColor.rgb * _ao * _tuftShade;
-              diffuseColor.rgb = mix(diffuseColor.rgb, _tipTint, pow(uShellHeight, 1.9) * 0.14);
+              diffuseColor.rgb = mix(diffuseColor.rgb, _tipTint, pow(uShellHeight, 1.75) * 0.18);
               // Soft dark-charcoal plush eyebrow hairs growing right out of his blue forehead fur!
               diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.022, 0.025, 0.030) * _ao * _tuftShade, _shellLiveBrow);`,
             )
             .replace(
               '#include <emissivemap_fragment>',
               `#include <emissivemap_fragment>
-              // Soft velvety cobalt halo on grazing silhouette angles (softened on charcoal brow hairs)
+              // Subtle velvety rim highlight on grazing silhouette angles (zero chalky glow)
               vec3 _viewDirV = normalize(vViewPosition);
               float _velvetFresnel = pow(1.0 - abs(dot(normalize(normal), _viewDirV)), 2.25);
-              vec3 _rimTint = mix(vec3(0.52, 0.55, 0.62), vec3(0.088, 0.235, 0.61), _tiaBlueMask);
-              totalEmissiveRadiance += _rimTint * _velvetFresnel * (0.022 + 0.072 * uShellHeight) * (1.0 - _shellLiveBrow * 0.85);`,
+              vec3 _rimTint = mix(vec3(0.62, 0.60, 0.58), vec3(0.16, 0.34, 0.69), _tiaBlueMask);
+              totalEmissiveRadiance += _rimTint * _velvetFresnel * (0.018 + 0.062 * uShellHeight) * (1.0 - _shellLiveBrow * 0.85);`,
             );
       };
 
-      // Single shared shader program cache key across all 7 shells
-      shellMat.customProgramCacheKey = () => 'tia-soft-fur-shell-lambert-v15';
+      // Single shared shader program cache key across all 12 shells
+      shellMat.customProgramCacheKey = () => 'tia-soft-fur-shell-lambert-v18';
       shellMat.needsUpdate = true;
       disposables.push(shellMat);
 
@@ -927,7 +1004,12 @@ export function attachPlushFurSystem(
   }
 
   return {
-    update(elapsed: number, expression?: FaceExpressionState, ears?: EarMotionState) {
+    update(
+      elapsed: number,
+      expression?: FaceExpressionState,
+      ears?: EarMotionState,
+      furPhysics?: FurPhysicsState,
+    ) {
       for (let i = 0; i < timeUniforms.length; i++) {
         timeUniforms[i].value = elapsed;
       }
@@ -944,6 +1026,17 @@ export function attachPlushFurSystem(
       if (ears) {
         exprUniforms.uEarLeft.value.set(ears.leftFlap, ears.leftTwist, ears.leftPitch);
         exprUniforms.uEarRight.value.set(ears.rightFlap, ears.rightTwist, ears.rightPitch);
+      }
+      if (furPhysics) {
+        furPhysicsUniforms.uFurSway.value.set(furPhysics.swayX, furPhysics.swayY, furPhysics.swayZ);
+        furPhysicsUniforms.uFurAngular.value.set(furPhysics.angYawVel, furPhysics.angCockVel);
+        furPhysicsUniforms.uFurPuff.value = furPhysics.puff;
+        furPhysicsUniforms.uFurWind.value = furPhysics.wind;
+        furPhysicsUniforms.uFurRipple.value.set(furPhysics.rippleAmp, furPhysics.ripplePhase);
+        furPhysicsUniforms.uFurRippleOrigin.value.set(
+          furPhysics.rippleSideX,
+          furPhysics.rippleHeightY,
+        );
       }
     },
     dispose() {

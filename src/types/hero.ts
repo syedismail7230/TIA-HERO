@@ -40,4 +40,22 @@ export interface CursorGrabState {
   pullY: number;
 }
 
-
+export interface FurPhysicsState {
+  /** Local-frame inertial hair sway vector (+X left, +Y up, +Z forward) */
+  swayX: number;
+  swayY: number;
+  swayZ: number;
+  /** Angular lag impulse from head yaw & cock speed (whips ear/cheek fur outward) */
+  angYawVel: number;
+  angCockVel: number;
+  /** Radial fluff puff (+1 on boop/hop apex, negative compresses gently during head-pat) */
+  puff: number;
+  /** Running wind-drag intensity (0..1) */
+  wind: number;
+  /** Interactive touch/petting ripple wave amplitude & phase */
+  rippleAmp: number;
+  ripplePhase: number;
+  /** Focus point of active touch ripple in bind-space (+X left, +Y up) */
+  rippleSideX: number;
+  rippleHeightY: number;
+}
