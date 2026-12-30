@@ -139,9 +139,13 @@ export function TiaHeroCanvas({
     );
     renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    renderer.domElement.style.position = 'absolute';
+    renderer.domElement.style.inset = '0';
     renderer.domElement.style.display = 'block';
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
+    renderer.domElement.style.maxWidth = 'none';
+    renderer.domElement.style.maxHeight = 'none';
     mountEl.appendChild(renderer.domElement);
 
     const scene = new THREE.Scene();
@@ -238,11 +242,16 @@ export function TiaHeroCanvas({
       outPos: THREE.Vector3,
       outLook: THREE.Vector3,
     ) => {
-      const followX = charX * 0.44;
+      const isPortrait = aspect < 0.85;
+      const followX = charX * (isPortrait ? 0.30 : 0.44);
       const followZ = charZ * 0.34;
-      const dist = aspect < 0.85 ? 5.25 : 4.28;
-      outPos.set(followX, 0.94, followZ + dist);
-      outLook.set(followX, 0.72, followZ);
+      const dist = isPortrait
+        ? THREE.MathUtils.clamp(2.55 / Math.max(aspect, 0.36), 5.15, 7.2)
+        : 4.28;
+      const camY = isPortrait ? 1.02 : 0.94;
+      const lookY = isPortrait ? 0.78 : 0.72;
+      outPos.set(followX, camY, followZ + dist);
+      outLook.set(followX, lookY, followZ);
     };
 
     const currentLookAt = new THREE.Vector3(0, 0.72, 0);
@@ -675,10 +684,29 @@ export function TiaHeroCanvas({
     renderer.domElement.addEventListener('webglcontextlost', onContextLost);
     renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
 
+    let lastCanvasW = 0;
+    let lastCanvasH = 0;
+    let lastDpr = 0;
+    let lastAspect = width / Math.max(1, height);
+
     const handleResize = () => {
       if (!mountEl) return;
-      const w = Math.max(1, mountEl.clientWidth || window.innerWidth || 1);
-      const h = Math.max(1, mountEl.clientHeight || window.innerHeight || 1);
+      const rect = mountEl.getBoundingClientRect();
+      const rawW = rect.width > 0 ? rect.width : mountEl.clientWidth || window.innerWidth;
+      const rawH = rect.height > 0 ? rect.height : mountEl.clientHeight || window.innerHeight;
+      const w = Math.max(1, Math.round(rawW));
+      const h = Math.max(1, Math.round(rawH));
+      const dpr = isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5);
+
+      if (w === lastCanvasW && h === lastCanvasH && dpr === lastDpr) return;
+
+      const nextAspect = w / h;
+      const aspectJumped = Math.abs(nextAspect - lastAspect) > 0.16;
+      lastCanvasW = w;
+      lastCanvasH = h;
+      lastDpr = dpr;
+      lastAspect = nextAspect;
+
       cursorSnatchAllowed = isDesktopCursorEnv();
       if (!cursorSnatchAllowed && rigRef.current?.isHolding()) {
         rigRef.current.releaseCursorGrab(false);
@@ -687,13 +715,28 @@ export function TiaHeroCanvas({
         forceSamples.length = 0;
         emitGrabReleased();
       }
-      camera.aspect = w / h;
+      renderer.setPixelRatio(dpr);
+      camera.aspect = nextAspect;
       camera.updateProjectionMatrix();
       renderer.setSize(w, h, false);
+
+      if (aspectJumped && !isUserOrbiting) {
+        computeDesiredCamera(
+          nextAspect,
+          charPosRef.current.x,
+          charPosRef.current.z,
+          camera.position,
+          currentLookAt,
+        );
+        camera.lookAt(currentLookAt);
+        controls.target.copy(currentLookAt);
+      }
     };
     handleResize();
     const resizeObserver = new ResizeObserver(handleResize);
     resizeObserver.observe(mountEl);
+    window.addEventListener('resize', handleResize);
+    window.addEventListener('orientationchange', handleResize);
 
     let frameId = 0;
     const clock = new THREE.Clock();
@@ -718,6 +761,9 @@ export function TiaHeroCanvas({
 
     function tick() {
       if (disposed) return;
+
+      // Self-heal viewport/DPR if mobile browser chrome or host iframe resized silently
+      handleResize();
 
       const dt = Math.min(clock.getDelta(), 0.05);
       const elapsed = clock.getElapsedTime();
@@ -987,6 +1033,8 @@ export function TiaHeroCanvas({
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       resizeObserver.disconnect();
+      window.removeEventListener('resize', handleResize);
+      window.removeEventListener('orientationchange', handleResize);
       controls.dispose();
       stage.dispose();
       proxyGeo.dispose();

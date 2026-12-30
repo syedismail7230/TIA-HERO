@@ -249,7 +249,7 @@ export default function App() {
 
   return (
     <main
-      className={`custom-cursor-stage relative h-screen w-screen overflow-hidden select-none ${mainBgClass}`}
+      className={`custom-cursor-stage relative h-screen w-full overflow-hidden supports-[height:100dvh]:h-[100dvh] select-none ${mainBgClass}`}
       style={
         embedConfig.customBg ? { backgroundColor: embedConfig.customBg } : undefined
       }
@@ -257,10 +257,10 @@ export default function App() {
       {/* Bold Hero Headline Layered Directly Behind the Transparent 3D Koala */}
       {embedConfig.headlineText && loadState.status === 'ready' && (
         <div
-          className="pointer-events-none absolute inset-0 z-0 flex items-center justify-center px-6"
+          className="pointer-events-none absolute inset-x-0 top-[9%] z-0 flex justify-center px-5 sm:inset-0 sm:top-0 sm:items-center sm:px-6"
           aria-hidden="false"
         >
-          <h1 className="-translate-y-[8vh] text-center font-sans text-[clamp(2.2rem,6.8vw,6.2rem)] leading-none font-bold tracking-[-0.025em] text-[#0A6CFF] select-none sm:whitespace-nowrap">
+          <h1 className="max-w-[13ch] text-center font-sans text-[clamp(1.85rem,6.8vw,6.2rem)] leading-[1.08] font-bold tracking-[-0.025em] text-[#0A6CFF] [text-wrap:balance] select-none sm:max-w-none sm:-translate-y-[8vh] sm:leading-none sm:whitespace-nowrap">
             {embedConfig.headlineText}
           </h1>
         </div>
@@ -280,14 +280,14 @@ export default function App() {
 
       {/* Minimalist Bottom Value Strip (hidden automatically in clean ?embed=1 hero mode) */}
       {embedConfig.showStrip && (
-        <footer className="pointer-events-none fixed inset-x-0 bottom-7 z-10 flex justify-center px-4 md:bottom-9">
-          <div className="pointer-events-auto inline-flex flex-wrap items-center justify-center gap-x-3 gap-y-1 rounded-md bg-[#F4F7FC] px-4 py-2 text-[12px] font-medium tracking-[-0.005em] text-[#5B7090] md:text-[13px]">
+        <footer className="pointer-events-none fixed inset-x-0 bottom-5 z-10 flex justify-center px-4 sm:bottom-7 md:bottom-9">
+          <div className="pointer-events-auto inline-flex max-w-full flex-col items-center justify-center gap-x-3 gap-y-1.5 rounded-md bg-[#F4F7FC] px-4 py-2.5 text-center text-[12px] font-medium tracking-[-0.005em] text-[#5B7090] sm:flex-row sm:flex-wrap sm:gap-y-1 sm:py-2 md:text-[13px]">
             <span className="whitespace-nowrap">Audience Authenticity</span>
-            <span className="text-[#C2CFE3]" aria-hidden="true">
+            <span className="hidden text-[#C2CFE3] sm:inline" aria-hidden="true">
               ·
             </span>
             <span className="whitespace-nowrap">Deterministic 5% Milestone Vault</span>
-            <span className="text-[#C2CFE3]" aria-hidden="true">
+            <span className="hidden text-[#C2CFE3] sm:inline" aria-hidden="true">
               ·
             </span>
             <span className="whitespace-nowrap">Instant Settlements</span>
